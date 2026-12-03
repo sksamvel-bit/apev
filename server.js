@@ -326,7 +326,8 @@ const ROUTE_QUOTA = createRouteQuota({
 // developers.google.com/maps/billing-and-pricing/pricing (checked 2026-10-20): Dynamic Maps 10,000, Autocomplete Requests 10,000,
 // Place Details Essentials 10,000 (formattedAddress+location; displayName would make it Pro = 5,000), Nearby Search Pro 5,000,
 // Compute Routes Pro (TRAFFIC_AWARE) 5,000. Our caps are ~80 % of that plus a daily share; GOOGLE_CAP_<SKU>_DAY/_MONTH override.
-const GOOGLE_FREE_MONTHLY = { routes: 5000, mapload: 10000, autocomplete: 10000, details: 10000, nearby: 5000 };
+// Compute Routes Enterprise (traffic information on polylines, v3.10.145) 1,000.
+const GOOGLE_FREE_MONTHLY = { routes: 5000, routes_traffic: 1000, mapload: 10000, autocomplete: 10000, details: 10000, nearby: 5000 };
 function skuQuota(sku, dayDefault, monthDefault) {
   const up = sku.toUpperCase();
   const adapter = quotaAdapter ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_' + sku }) : null;
@@ -339,6 +340,7 @@ function skuQuota(sku, dayDefault, monthDefault) {
 }
 const GOOGLE_QUOTAS = {
   routes: ROUTE_QUOTA,                              // 100/day, 4,000/month (free 5,000)
+  routes_traffic: skuQuota('routes_traffic', 25, 800), // free 1,000 (Enterprise: traffic colours on the first route of a trip)
   mapload: skuQuota('mapload', 300, 8000),          // free 10,000
   autocomplete: skuQuota('autocomplete', 300, 8000), // free 10,000
   details: skuQuota('details', 300, 8000),          // free 10,000 (Essentials fields only)

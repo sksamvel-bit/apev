@@ -267,6 +267,60 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   ok(/if \(eta\) eta\.classList\.remove\("show"\)/.test(src), 'v3.10.101: arrival strip hidden when navigation stops');
 }
 
+// ---- v3.10.145: arrow on the route line (map matching) + live arrival time ----
+{
+  const U = require('../map-gl.js');
+  // an L-shaped route: 200 m east, then 200 m north
+  const L = [{ lat: 41.7, lng: 44.8 }, { lat: 41.7, lng: 44.80241 }, { lat: 41.7018, lng: 44.80241 }], cum = G.routeCum(L);
+  const p = G.pointAlong(L, cum, cum[1] + 50, 0);
+  ok(p.i === 1 && Math.abs(G.meters(p, { lat: 41.7, lng: 44.80241 }) - 50) < 2 && Math.abs(p.bearing) < 1, 'v3.10.145: pointAlong walks past the bend (50 m up the 2nd leg, heading north)');
+  ok(G.pointAlong(L, cum, 1e9, 0).i === 1 && G.pointAlong(L, cum, -5, 2).i === 0, 'v3.10.145: pointAlong clamps to the line ends');
+  ok(G.routeSnap(12, 92, 10, 90) === true, 'v3.10.145: 12 m beside the route, same way -> drawn on the line');
+  ok(G.routeSnap(G.SNAP_M + 5, 90, 10, 90) === false, 'v3.10.145: farther than SNAP_M -> raw GPS');
+  ok(G.routeSnap(8, 200, 10, 90) === false && G.routeSnap(8, 200, 0, 90) === true, 'v3.10.145: the wrong way while moving -> raw GPS; standing -> snapped');
+  ok(G.routeSnap(8, 355, 10, 20) === true, 'v3.10.145: heading compare wraps through north');
+  // a fix 10 m south of the first leg, 20 m before the bend, 10 m/s: the drawn arrow sits on the line and turns the corner
+  const gl = G.createCarGlide(U);
+  gl.setFix({ lat: 41.69991, lng: 44.80217, headingDeg: 90, speedMs: 0 }, 0, { coords: L, cum, along: cum[1] - 20 });
+  let f = null; for (let t = 50; t <= 1500; t += 50) f = gl.frame(t, 50);
+  ok(G.meters(f, { lat: 41.7, lng: 44.80217 }) < 1, 'v3.10.145: snapped arrow is drawn on the line, not 10 m beside it (' + G.meters(f, { lat: 41.7, lng: 44.80217 }).toFixed(1) + ' m)');
+  gl.setFix({ lat: 41.69991, lng: 44.80235, headingDeg: 90, speedMs: 10 }, 2000, { coords: L, cum, along: cum[1] - 5 });
+  for (let t = 2050; t <= 3500; t += 50) f = gl.frame(t, 50);
+  ok(f.lat > 41.7 + 0.00005 && Math.abs(f.lng - 44.80241) < 0.00003, 'v3.10.145: dead reckoning follows the bend (north leg) instead of running on east');
+  ok(f.heading < 45 || f.heading > 315, 'v3.10.145: heading turned north with the line (' + f.heading.toFixed(0) + ')');
+  const g0 = G.createCarGlide(U);
+  g0.setFix({ lat: 41.69991, lng: 44.80217, headingDeg: 90, speedMs: 0 }, 0, null);
+  ok(Math.abs(g0.frame(16, 16).lat - 41.69991) < 1e-9, 'v3.10.145: no snap -> the raw fix as before');
+  // pace
+  const pt = G.createPaceTracker();
+  ok(pt.pace() === 1, 'v3.10.145: no data -> pace 1');
+  pt.add(0, 0); pt.add(60000, 0);
+  ok(pt.pace() === 1, 'v3.10.145: under 90 s (a red light) -> pace 1');
+  pt.add(180000, 0);
+  ok(pt.pace() === 1.5, 'v3.10.145: 3 min standing -> pace capped at 1.5');
+  const fast = G.createPaceTracker(); fast.add(0, 0); fast.add(120000, 240);
+  ok(fast.pace() === 0.75, 'v3.10.145: twice as fast as planned -> pace floor 0.75');
+  const win = G.createPaceTracker(); win.add(0, 0); win.add(200000, 0); for (let t = 300000; t <= 900000; t += 10000) win.add(t, (t - 300000) / 1000 + 10);
+  ok(Math.abs(win.pace() - 1) < 0.1, 'v3.10.145: an old jam leaves the 5 min window (pace ' + win.pace().toFixed(2) + ')');
+  ok(G.liveRemainSec(1200, 1.5) === 1500 && G.liveRemainSec(300, 1.5) === 450 && G.liveRemainSec(1200, 1) === 1200, 'v3.10.145: the pace changes only the next 10 min of the plan');
+  ok(G.etaInfo(1113, 2226, 1200, 0, 1.5).dur === '15 წთ' && G.etaInfo(1113, 2226, 1200, 0).dur === '10 წთ', 'v3.10.145: etaInfo uses the pace (default 1)');
+  ok(/S\.glide\.setFix\(fix, performance\.now\(\), snap\)/.test(src) && /if \(S\.pace\) S\.pace\.reset\(\);   \/\/ a new plan/.test(src), 'v3.10.145: syncCar feeds the snap to the glide; a reroute resets the pace');
+}
+
+// ---- v3.10.145: traffic colours only on the chosen route (Enterprise SKU under its own cap) ----
+{
+  const ss = G.slowStretches([{ endPolylinePointIndex: 3, speed: 'NORMAL' }, { startPolylinePointIndex: 3, endPolylinePointIndex: 6, speed: 'SLOW' }, { startPolylinePointIndex: 6, endPolylinePointIndex: 9, speed: 'SLOW' }, { startPolylinePointIndex: 9, endPolylinePointIndex: 12, speed: 'TRAFFIC_JAM' }, { endPolylinePointIndex: 2, speed: 'TRAFFIC_JAM' }]);
+  ok(JSON.stringify(ss) === JSON.stringify([{ s: 3, e: 9, speed: 'SLOW' }, { s: 9, e: 12, speed: 'TRAFFIC_JAM' }, { s: 0, e: 2, speed: 'TRAFFIC_JAM' }]), 'v3.10.145: slow stretches only, same-speed neighbours merged, a left-out start index is 0: ' + JSON.stringify(ss));
+  ok(G.slowStretches(undefined).length === 0 && G.slowStretches(Array.from({ length: 100 }, (_, i) => ({ startPolylinePointIndex: 2 * i, endPolylinePointIndex: 2 * i + 1, speed: 'SLOW' }))).length === 40, 'v3.10.145: no data -> none; at most 40 lines');
+  const p = G.parseRoutesResponse({ routes: [{ polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC_mqNvxq`@' }, duration: '100s', travelAdvisory: { speedReadingIntervals: [{ startPolylinePointIndex: 0, endPolylinePointIndex: 2, speed: 'TRAFFIC_JAM' }] } }] });
+  ok(p[0].speeds.length === 1 && p[0].speeds[0].speed === 'TRAFFIC_JAM', 'v3.10.145: parseRoutesResponse keeps the slow stretches');
+  ok(!G.routesRequestBody({ lat: 1, lng: 2 }, { lat: 3, lng: 4 }, 0).extraComputations && G.routesRequestBody({ lat: 1, lng: 2 }, { lat: 3, lng: 4 }, 0, true).extraComputations[0] === 'TRAFFIC_ON_POLYLINE', 'v3.10.145: TRAFFIC_ON_POLYLINE only when asked');
+  const f = src.slice(src.indexOf('async function fetchGoogleRoutes'), src.indexOf('function fallbackNote'));
+  ok(/if \(wantTraffic && !\(departInMin > 0\)\) \{ try \{ await permit\("routes_traffic", true\)/.test(f) && /if \(!traffic\) \{ try \{ await permit\("routes"\)/.test(f), 'v3.10.145: the colours need their own quiet permit; without it the usual routes permit');
+  ok(/fetchGoogleRoutes\(from, S\.place\.loc, depart, true\)/.test(src) && /fetchGoogleRoutes\(from, S\.place\.loc, 0\)/.test(src), 'v3.10.145: colours on the first route only, a reroute stays a Pro request');
+  ok(/if \(j\.e <= i && !j\.gone\) \{ j\.line\.setMap\(null\)/.test(src), 'v3.10.145: a passed jam line is hidden');
+}
+
 // v3.10.102: Google route line thin + see-through, no white casing, so the traffic colours under it stay visible
 ok(/strokeColor: "#3e6ae1", strokeOpacity: 0\.7, strokeWeight: 4/.test(src) && !/strokeColor: "#ffffff", strokeOpacity: 1, strokeWeight: 10/.test(src), 'v3.10.102: route line does not hide Google traffic');
 

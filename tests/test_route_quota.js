@@ -39,7 +39,7 @@ ok(!/PUBLIC_AUTH_PATHS[^;]*google-(permit|usage)/.test(srv), '/api/google-permit
   const free = {}; for (const m of srv.match(/GOOGLE_FREE_MONTHLY = \{([^}]*)\}/)[1].matchAll(/(\w+): (\d+)/g)) free[m[1]] = +m[2];
   const caps = { routes: [100, 4000] }; for (const m of srv.matchAll(/skuQuota\('(\w+)', (\d+), (\d+)\)/g)) caps[m[1]] = [+m[2], +m[3]];
   const skus = Object.keys(caps);
-  ok(skus.length === 5 && skus.every((s) => free[s] > 0), 'caps for routes, mapload, autocomplete, details, nearby, each with its Google free cap');
+  ok(skus.length === 6 && skus.every((s) => free[s] > 0), 'caps for routes, routes_traffic, mapload, autocomplete, details, nearby, each with its Google free cap');
   ok(skus.every((s) => caps[s][1] <= 0.8 * free[s] && caps[s][0] * 31 <= free[s]), 'monthly caps <= 80 % of free and daily caps x 31 days < free: ' + skus.map((s) => s + ' ' + caps[s].join('/') + ' of ' + free[s]).join(', '));
   const resets = eval('(' + srv.match(/function quotaResetDates[\s\S]*?\n\}/)[0] + ')');
   const r = resets(Date.UTC(2026, 9, 31, 21, 0));   // 01:00 on 1 November in Tbilisi
