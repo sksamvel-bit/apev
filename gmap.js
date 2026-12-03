@@ -153,17 +153,22 @@
     const ticks = typeof o.ticks === "number" ? o.ticks : 4;
     const cooldownMs = typeof o.cooldownMs === "number" ? o.cooldownMs : 20000;
     const maxReroutes = typeof o.maxReroutes === "number" ? o.maxReroutes : 12;
+    // v3.10.146 (Yandex-style quick reroute): driving the wrong way from the route line (wrongWay) already 20 m off it is a
+    // missed turn for sure, so 2 fixes are enough instead of 4 at 45 m
+    const quickM = typeof o.quickM === "number" ? o.quickM : 20;
+    const quickTicks = typeof o.quickTicks === "number" ? o.quickTicks : 2;
 
     let offCount = 0;
     let lastReroute = -Infinity;
     let rerouteCount = 0;
 
     return {
-      update(distM, nowMs) {
+      update(distM, nowMs, wrongWay) {
         const now = typeof nowMs === "number" ? nowMs : Date.now();
-        if (distM > thresholdM) {
+        const quick = !!wrongWay && distM > quickM;
+        if (distM > thresholdM || quick) {
           offCount++;
-          if (offCount >= ticks) {
+          if (offCount >= (quick ? quickTicks : ticks)) {
             if (rerouteCount < maxReroutes && (now - lastReroute) >= cooldownMs) {
               rerouteCount++;
               lastReroute = now;
@@ -472,6 +477,37 @@
     if (!(speedMs > 2) || fixHeading == null || !isFinite(fixHeading) || segBearing == null) return true;
     const diff = Math.abs(((fixHeading - segBearing) % 360 + 540) % 360 - 180);
     return diff <= 50;
+  }
+
+  /** v3.10.146: share of route `a` (up to 60 sample points) lying within 30 m of line `b`: 1 = the same roads. */
+  function routeOverlap(a, b) {
+    if (!a || a.length < 2 || !b || b.length < 2) return 0;
+    const n = Math.min(60, a.length), step = (a.length - 1) / (n - 1);
+    let hit = 0;
+    for (let k = 0; k < n; k++) if (nearestOnPolyline(a[Math.round(k * step)], b).d <= 30) hit++;
+    return hit / n;
+  }
+
+  /** v3.10.146 (Yandex: the route keeps being re-checked against live traffic). Fresh Google routes from the car vs the rest of
+   *  the current one: { same: fresh seconds for the current roads or null, better: { route, gainSec } or null }. A route
+   *  counts as better at 5 min and 10 % faster than the current roads. */
+  function pickBetter(routes, restCoords, restSec) {
+    let same = null, best = null;
+    (routes || []).forEach((r) => {
+      if (!r || !r.coords || !(r.durationSec > 0)) return;
+      if (routeOverlap(r.coords, restCoords) >= 0.9) { if (same == null || r.durationSec < same) same = r.durationSec; }
+      else if (!best || r.durationSec < best.durationSec) best = r;
+    });
+    const ref = same != null ? same : restSec;
+    const gain = best ? ref - best.durationSec : 0;
+    return { same, better: best && gain >= 300 && gain >= 0.1 * ref ? { route: best, gainSec: gain } : null };
+  }
+
+  /** v3.10.146: the car moves (> 4 m/s, so the GPS heading is real) more than 60 deg away from its nearest route segment. */
+  function wrongWay(fix, coords, i) {
+    if (!fix || !(fix.speedMs > 4) || fix.headingDeg == null || !isFinite(fix.headingDeg) || !(i >= 0) || !coords[i + 1]) return false;
+    const b = bearing(coords[i], coords[i + 1]);
+    return Math.abs(((fix.headingDeg - b) % 360 + 540) % 360 - 180) > 60;
   }
 
   /** v3.10.145: live arrival time. The car's pace over the last 5 min against the planned (traffic) time for the same
@@ -1151,7 +1187,7 @@
           if (S.pace && total > 0) S.pace.add(Date.now(), (rt.durationSec || 0) * S.carAlong / total);
           if (routeSnap(nr.d, fix.headingDeg, fix.speedMs, bearing(rt.coords[nr.i], rt.coords[nr.i + 1] || rt.coords[nr.i]))) snap = { coords: rt.coords, cum: rt.cum, along: S.carAlong };
         }
-        if (S.offRouteTracker.update(nr.d)) reroute();
+        if (S.offRouteTracker.update(nr.d, Date.now(), wrongWay(fix, rt.coords, nr.i))) reroute();
       }
       if (S.glide) { S.glide.setFix(fix, performance.now(), snap); wakeCar(); }
       const left = S.carAlong != null && rt && rt.cum ? rt.cum[rt.cum.length - 1] - S.carAlong : null;
@@ -1516,11 +1552,11 @@
    *  and with 200 from a desktop or the car's browser (verified 2026-10-19), so the call cannot stay on the server. */
   /** wantTraffic (v3.10.145): only the first route of a trip asks for the traffic colours on the line, under their own quiet
    *  cap (routes_traffic, 25/day, 800/month); past it, or for a reroute or a later departure, the usual Pro request. */
-  async function fetchGoogleRoutes(from, to, departInMin, wantTraffic) {
+  async function fetchGoogleRoutes(from, to, departInMin, wantTraffic, quiet) {
     const fail = (code) => { const e = new Error("Routes: " + code); e.code = code; return e; };
     let traffic = false;
     if (wantTraffic && !(departInMin > 0)) { try { await permit("routes_traffic", true); traffic = true; } catch (_) {} }
-    if (!traffic) { try { await permit("routes"); } catch (e) { throw fail(e.code || "permit"); } }
+    if (!traffic) { try { await permit("routes", quiet); } catch (e) { throw fail(e.code || "permit"); } }
     if (!S.key) throw fail("no-key");
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
@@ -1694,6 +1730,76 @@
     wakeCar();
   }
 
+  // ---- v3.10.146: a faster route while driving (every 10 min, trips with 12+ min left, at most 6 checks = 6 Routes calls) ----
+  async function checkBetterRoute() {
+    const rt = S.routes[S.routeIdx];
+    if (!S.open || !S.navigating || S.rerouting || S.betterBusy || S.betterOffer || !S.place || !S.carPos || !rt || rt.source === "osrm" || S.carAlong == null) return;
+    if (Date.now() - (S.betterAt || 0) < 600000 || (S.betterChecks || 0) >= 6) return;
+    if (!rt.cum) rt.cum = routeCum(rt.coords);
+    const total = rt.cum[rt.cum.length - 1], remainM = total - S.carAlong;
+    const restSec = liveRemainSec((rt.durationSec || 0) * remainM / total, S.pace ? S.pace.pace() : 1);
+    if (restSec < 720 || remainM < 3000) return;
+    S.betterBusy = true; S.betterAt = Date.now(); S.betterChecks = (S.betterChecks || 0) + 1;
+    try {
+      const routes = await fetchGoogleRoutes(S.carPos, S.place.loc, 0, false, true);
+      if (!S.navigating || S.routes[S.routeIdx] !== rt || S.rerouting) return;
+      const pick = pickBetter(routes, rt.coords.slice(Math.max(0, S.segIdx)), restSec);
+      if (pick.same != null && remainM > 0) {   // the same roads, fresh traffic: the arrival time follows Google again
+        rt.durationSec = pick.same * total / remainM;
+        if (S.pace) S.pace.reset();
+        updateEta();
+      }
+      if (pick.better) showBetter(pick.better);
+    } catch (e) {
+      if (e && /^cap/.test(e.code || "")) S.betterChecks = 99;   // the Routes cap: no more checks on this trip
+    } finally { S.betterBusy = false; }
+  }
+
+  function showBetter(b) {
+    const min = Math.round(b.gainSec / 60);
+    S.betterOffer = b;
+    if (S.betterLine) S.betterLine.setMap(null);
+    S.betterLine = new S.g.maps.Polyline({ path: b.route.coords, map: S.map, strokeColor: "#22c55e", strokeOpacity: 0.85, strokeWeight: 5, zIndex: 10, clickable: false });
+    let el = $("gmap-better");
+    if (!el) {
+      el = document.createElement("button");
+      el.id = "gmap-better"; el.type = "button"; el.className = "gmap-better";
+      const stop = (e) => e.stopPropagation();
+      ["touchstart", "mousedown", "pointerdown"].forEach((t) => el.addEventListener(t, stop));
+      el.addEventListener("click", (e) => { e.stopPropagation(); takeBetter(); });
+      ($("gmap-layer") || document.body).appendChild(el);
+    }
+    el.textContent = "⚡ " + min + " წთ-ით სწრაფი გზა · გადასვლა";
+    el.classList.add("show");
+    speak("ნაპოვნია " + min + " წუთით სწრაფი გზა");
+    clearTimeout(S.betterTimer);
+    S.betterTimer = setTimeout(hideBetter, 20000);   // not taken: stay on the current route
+  }
+
+  function hideBetter() {
+    clearTimeout(S.betterTimer);
+    S.betterOffer = null;
+    if (S.betterLine) { S.betterLine.setMap(null); S.betterLine = null; }
+    const el = typeof document !== "undefined" && $("gmap-better");
+    if (el) el.classList.remove("show");
+  }
+
+  function takeBetter() {
+    const b = S.betterOffer;
+    hideBetter();
+    if (!b || !S.navigating) return;
+    S.routes = [b.route]; S.routeIdx = 0; S.stepIdx = 0; S.segIdx = 0; S.carAlong = null;
+    if (S.pace) S.pace.reset();
+    if (S.offRouteTracker) S.offRouteTracker.reset();
+    S.betterAt = Date.now();
+    drawRoutes();
+    if (S.voice) S.voice.reset();
+    prefetchSignals();
+    updateNavBanner();
+    speak("გადავედით სწრაფ გზაზე");
+    setStatus("გადავედით სწრაფ გზაზე", 3000);
+  }
+
   function startNavigation() {
     if (!S.routes.length) return;
     S.navigating = true; S.follow = true; S.stepIdx = 0; S.segIdx = 0; S.carAlong = null;
@@ -1702,6 +1808,7 @@
     drawRoutes();   // v3.10.105: without the grey alternatives (a tap on one would switch the route while driving)
     S.offRouteTracker = createOffRouteTracker({ thresholdM: OFF_ROUTE_M, ticks: 4, cooldownMs: 20000, maxReroutes: 12 });
     S.pace = createPaceTracker();
+    S.betterAt = Date.now(); S.betterChecks = 0; hideBetter();
     S.voice = createVoiceCues();
     prefetchSignals();
     window.__gmapNavigating = true;   // routing.js stays quiet: one voice at a time
@@ -1735,6 +1842,7 @@
     if (was && S.map && S.routes.length) drawRoutes();   // the alternatives come back with the route card
     S.offRouteTracker = null;
     S.pace = null;
+    hideBetter();
     S.voice = null;
     if (typeof window !== "undefined") window.__gmapNavigating = false;
     const layer = $("gmap-layer");
@@ -1766,6 +1874,7 @@
       S.stepIdx = 0;
       S.segIdx = 0;
       if (S.pace) S.pace.reset();   // a new plan (new traffic ETA): the pace is measured against it from now
+      S.betterAt = Date.now(); hideBetter();
       drawRoutes();
       renderRouteOptions();
       updateNavBanner();
@@ -1993,6 +2102,7 @@
       resumeSavedNav();
       setTimeout(checkPlannedTrip, 4000);   // v3.10.117: after a possible resumed navigation
       S.timers.push(setInterval(checkPlannedTrip, 600000));
+      S.timers.push(setInterval(checkBetterRoute, 60000));   // v3.10.146: does its own 10 min spacing
       setSideOpen(true);
       S.timers.push(setInterval(sideTick, 1000));
     } catch (e) {
@@ -2254,7 +2364,7 @@
     } else { document.body.classList.remove("gmap-loading"); needOurMap(); }   // v3.10.133: no Google map at the start: no logo
   }
 
-  const api = { init, open, close, isOpen: () => S.open, isEnabled: () => S.enabled, camMoves: () => S.camCount, firstTilesMs: () => S.firstTilesMs || null, isVector: () => !!S.vector, tilt: () => (S.map && S.map.getTilt ? Math.round(S.map.getTilt() || 0) : 0), renderType: () => (S.map && S.map.getRenderingType ? String(S.map.getRenderingType() || "") : ""), gpuOn: () => !!S.gpuOn, mainMapIsGoogle, MAIN_MAP_KEY, selectMap, lookOf, placesHidden: () => cleanOn(), togglePlaces, look: () => S.look || "3d", shownMap, currentMainMap, MAP_KINDS, gpuPlan, openWithQuery, openWithDestination, focusPlace, SIDE_PROXIES, mapKey, distToPolylineM, nearestOnPolyline, createOffRouteTracker, createVoiceCues, nearestChargers, createCarGlide, aheadPoint, mapOptions, cameraNeedsUpdate, createFpsMeter, createTrafficGovernor, scaledBoxStyle, capText, warnText, decodePolyline, parseRoutesResponse, routesRequestBody, nextStepIndex, fmtDist, hazardLine, whenText, planState, nearForm, routeWeatherPoints, weatherHazard, hazardText, addRecent, thenPhrase, thenIsClose, autoZoom, sideShouldHide, maneuverIcon, routeCum, remainingOnRoute, etaInfo, pointAlong, routeSnap, slowStretches, createPaceTracker, liveRemainSec, SNAP_M, stepAlongs, nextStepAlong, distToStep, hasArrived, parseSavedNav, buildLoaderUrl, createDebouncer, osrmUrl, summarizeRoute, mapStyles, bearing, meters, CATEGORIES };
+  const api = { init, open, close, isOpen: () => S.open, isEnabled: () => S.enabled, camMoves: () => S.camCount, firstTilesMs: () => S.firstTilesMs || null, isVector: () => !!S.vector, tilt: () => (S.map && S.map.getTilt ? Math.round(S.map.getTilt() || 0) : 0), renderType: () => (S.map && S.map.getRenderingType ? String(S.map.getRenderingType() || "") : ""), gpuOn: () => !!S.gpuOn, mainMapIsGoogle, MAIN_MAP_KEY, selectMap, lookOf, placesHidden: () => cleanOn(), togglePlaces, look: () => S.look || "3d", shownMap, currentMainMap, MAP_KINDS, gpuPlan, openWithQuery, openWithDestination, focusPlace, SIDE_PROXIES, mapKey, distToPolylineM, nearestOnPolyline, createOffRouteTracker, createVoiceCues, nearestChargers, createCarGlide, aheadPoint, mapOptions, cameraNeedsUpdate, createFpsMeter, createTrafficGovernor, scaledBoxStyle, capText, warnText, decodePolyline, parseRoutesResponse, routesRequestBody, nextStepIndex, fmtDist, hazardLine, whenText, planState, nearForm, routeWeatherPoints, weatherHazard, hazardText, addRecent, thenPhrase, thenIsClose, autoZoom, sideShouldHide, maneuverIcon, routeCum, remainingOnRoute, etaInfo, pointAlong, routeSnap, slowStretches, wrongWay, routeOverlap, pickBetter, createPaceTracker, liveRemainSec, SNAP_M, stepAlongs, nextStepAlong, distToStep, hasArrived, parseSavedNav, buildLoaderUrl, createDebouncer, osrmUrl, summarizeRoute, mapStyles, bearing, meters, CATEGORIES };
   if (typeof document !== "undefined") {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => init());
     else init();

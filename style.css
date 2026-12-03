@@ -2230,6 +2230,9 @@ body.gmap-open .dock-controls { display: none; } /* the Google layer has its own
 .gmap-eta-time { font-size: 1.15rem; font-weight: 800; color: #4ade80; margin-right: 10px; }
 .gmap-eta-rest { font-size: 0.95rem; font-weight: 700; color: #e2e8f0; }
 #gmap-layer.navigating #gmap-status { bottom: 64px; }
+/* v3.10.146: a faster route found while driving; one tap switches, it goes away by itself after 20 s */
+.gmap-better { display: none; position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 5; min-height: 48px; padding: 10px 18px; border: 0; border-radius: 12px; background: #15803d; color: #fff; font-size: 1.05rem; font-weight: 800; white-space: nowrap; box-shadow: 0 4px 12px rgba(0,0,0,0.45); cursor: pointer; }
+.gmap-better.show { display: block; }
 /* v3.10.111: compass left of the side panel, at its top (48 px touch target, S4) */
 .gmap-compass { position: absolute; top: 72px; right: 25px; z-index: 4; width: 48px; height: 48px; padding: 0; border-radius: 50%; background: #fff; border: 2px solid #6b7fd7; box-shadow: 0 2px 8px rgba(0,0,0,0.35); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .gmap-compass svg { pointer-events: none; will-change: transform; }

@@ -47,7 +47,7 @@ ok(!/PUBLIC_AUTH_PATHS[^;]*google-(permit|usage)/.test(srv), '/api/google-permit
 }
 {
   const f = cli.slice(cli.indexOf('async function fetchGoogleRoutes'), cli.indexOf('function fallbackNote'));
-  ok(f.indexOf('permit("routes")') > -1 && f.indexOf('permit("routes")') < f.indexOf('routes.googleapis.com'), 'browser asks the server for a permit before every Routes call (cap stays server-side)');
+  ok(f.indexOf('permit("routes", quiet)') > -1 && f.indexOf('permit("routes", quiet)') < f.indexOf('routes.googleapis.com'), 'browser asks the server for a permit before every Routes call (cap stays server-side)');
   const pre = (call, sku) => { const i = cli.indexOf(call); return i > -1 && cli.lastIndexOf('permit("' + sku + '")', i) > cli.lastIndexOf('async function', i); };
   ok(pre('fetchAutocompleteSuggestions(', 'autocomplete') && pre('fetchFields(', 'details'), 'search and place details each ask for a permit first');
   ok(!cli.includes('searchNearby('), 'the ⚡ chip no longer calls Google Nearby Search (Pro): it shows our own charger database');

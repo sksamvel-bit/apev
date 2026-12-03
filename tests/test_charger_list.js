@@ -47,4 +47,23 @@ test("formatDistance: metres under 1 km, one decimal under 10 km", () => {
   assert.strictEqual(CL.formatDistance(37.2), "37 კმ");
 });
 
+
+// v3.10.146: road time (OSRM table) for the nearest stations
+test("tableUrl: car first, then stations as lng,lat; only row 0", () => {
+  const u = CL.tableUrl("https://r/table/v1/driving/", { lat: 41.7, lng: 44.8 }, [{ lat: 41.71, lon: 44.81 }, { lat: 41.72, lon: 44.82 }]);
+  assert.strictEqual(u, "https://r/table/v1/driving/44.8,41.7;44.81,41.71;44.82,41.72?sources=0&annotations=duration,distance");
+});
+test("parseTable + applyRoadTimes: the closer-by-road station comes first, unreachable ones keep air order after", () => {
+  const rows = CL.buildList(S, pos);   // near-ac, mid-dc, far
+  const st = rows.map((r) => r.st);
+  const road = CL.parseTable({ code: "Ok", durations: [[0, 900, 300, null]], distances: [[0, 6000, 2500, null]] }, st);
+  assert.strictEqual(road.size, 2);
+  const out = CL.applyRoadTimes(rows, road);
+  assert.deepStrictEqual(out.map((x) => x.st.name), ["mid-dc", "near-ac", "far"]);
+  assert.strictEqual(CL.roadText(out[0]), "5 წთ · 2.5 კმ");
+  assert.ok(/^~/.test(CL.roadText(out[2])));
+  assert.strictEqual(CL.parseTable({ code: "NoRoute" }, st).size, 0);
+  assert.strictEqual(CL.applyRoadTimes(rows, new Map()), rows);
+});
+
 console.log("\n" + passed + " charger list tests passed" + (process.exitCode ? " - WITH FAILURES" : ""));
