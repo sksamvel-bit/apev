@@ -126,6 +126,11 @@ function createRouteQuota(opts) {
   let synced = !adapter || typeof adapter.load !== 'function';
   let loading = null, lastLoad = -Infinity;
   let lastError = '', lastSavedAt = 0;   // shown by /api/google-usage: is the store really written?
+  // v3.10.149 (Samvel: "no limit may ever be passed, the card must never be charged"): strict = fail closed. While the store
+  // has not been read, or its last write failed, every call is refused: counting in memory from 0 after a restart (every
+  // deploy restarts the server) could pass the cap without anyone noticing. The page then uses OSRM / our map.
+  const strict = !!o.strict && !!adapter;
+  let writeFailed = false, writing = false;
 
   /** Calls spent before the store answered are added to what it holds for the same day / month. */
   function merge(stored) {
@@ -164,12 +169,14 @@ function createRouteQuota(opts) {
   function save() {
     if (!synced) return;
     if (adapter && typeof adapter.save === 'function') {
-      const note = (ok) => { if (ok === false) lastError = adapter.lastError || 'write failed'; else { lastError = ''; lastSavedAt = o.now(); } };
+      const note = (ok) => { writing = false; if (ok === false) { writeFailed = true; lastError = adapter.lastError || 'write failed'; } else { writeFailed = false; lastError = ''; lastSavedAt = o.now(); } };
+      const fail = (e) => { writing = false; writeFailed = true; lastError = 'write: ' + (e && e.message); };
       try {
-        const p = adapter.save(st);
-        if (p && typeof p.then === 'function') p.then(note, (e) => { lastError = 'write: ' + (e && e.message); });
+        writing = true;
+        const p = adapter.save(Object.assign({}, st));
+        if (p && typeof p.then === 'function') p.then(note, fail);
         else note(p);
-      } catch (e) { lastError = 'write: ' + (e && e.message); }
+      } catch (e) { fail(e); }
     }
   }
 
@@ -177,6 +184,8 @@ function createRouteQuota(opts) {
     tryConsume() {
       if (!synced && !loading && o.now() - lastLoad >= retryMs) load();
       roll();
+      if (strict && !synced) return { ok: false, reason: 'store', day: st.dayCount, month: st.monthCount };
+      if (strict && writeFailed) { if (!writing) save(); return { ok: false, reason: 'store', day: st.dayCount, month: st.monthCount }; }
       // month first: when both are used up, "resets tomorrow" would be wrong (tomorrow is still blocked by the month)
       if (st.monthCount >= o.monthCap) return { ok: false, reason: 'month', day: st.dayCount, month: st.monthCount };
       if (st.dayCount >= o.dayCap) return { ok: false, reason: 'day', day: st.dayCount, month: st.monthCount };
@@ -187,7 +196,7 @@ function createRouteQuota(opts) {
     init() { return readyPromise; },
     ready: readyPromise,
     isSynced() { return synced; },
-    status() { return { store: adapter ? (adapter.name || 'custom') : 'memory', synced, lastError, lastSavedAt: lastSavedAt ? new Date(lastSavedAt).toISOString() : null }; },
+    status() { return { store: adapter ? (adapter.name || 'custom') : 'memory', synced, strict, writeFailed, lastError, lastSavedAt: lastSavedAt ? new Date(lastSavedAt).toISOString() : null }; },
     adapter
   };
 }

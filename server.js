@@ -317,6 +317,7 @@ const quotaAdapter = (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_
   : null;
 const quotaFile = process.env.QUOTA_FILE_PATH || (process.env.DATA_DIR ? path.join(process.env.DATA_DIR, 'routes-usage.json') : path.join(__dirname, 'routes-usage.json'));
 const ROUTE_QUOTA = createRouteQuota({
+  strict: true,   // v3.10.149: fail closed when the counter store cannot be read or written
   adapter: quotaAdapter,
   file: quotaAdapter ? null : quotaFile,
   dayCap: parseInt(process.env.ROUTES_DAILY_CAP, 10) || 100,
@@ -332,6 +333,7 @@ function skuQuota(sku, dayDefault, monthDefault) {
   const up = sku.toUpperCase();
   const adapter = quotaAdapter ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_' + sku }) : null;
   return createRouteQuota({
+    strict: true,
     adapter,
     file: adapter ? null : path.join(path.dirname(quotaFile), 'google-usage-' + sku + '.json'),
     dayCap: parseInt(process.env['GOOGLE_CAP_' + up + '_DAY'], 10) || dayDefault,
@@ -1464,6 +1466,10 @@ const server = http.createServer((req, res) => {
     const gate = quota.tryConsume();
     const snap = quota.snapshot();
     const resets = quotaResetDates(Date.now());
+    if (!gate.ok && gate.reason === 'store') {
+      console.warn('[google-cap] ' + sku + ' refused: the counter store is not readable/writable (' + (quota.status().lastError || 'not read yet') + ')');
+      return sendJson(503, { error: 'store', sku });
+    }
     if (!gate.ok) {
       console.warn('[google-cap] ' + sku + ' ' + gate.reason + ' cap reached (' + (gate.reason === 'day' ? snap.dayCap : snap.monthCap) + ')');
       return sendJson(429, { error: 'cap', sku, reason: gate.reason, day: snap.day, month: snap.month, dayCap: snap.dayCap, monthCap: snap.monthCap, resetsOn: gate.reason === 'day' ? resets.day : resets.month });

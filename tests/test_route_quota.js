@@ -129,6 +129,30 @@ ok(!/PUBLIC_AUTH_PATHS[^;]*google-(permit|usage)/.test(srv), '/api/google-permit
     ok(q.snapshot().day === 101 && !q.tryConsume().ok, 'after the retry the cap counts stored 99 + 2 local calls and refuses');
   }
 
+  // 6b. v3.10.149 strict (the server): fail closed while the store is unread or its last write failed
+  {
+    let reads = 0, clock = now, cloud = { day: ts.day, dayCount: 3, month: ts.month, monthCount: 3 };
+    const flaky = { load() { reads++; return reads === 1 ? Promise.reject(new Error('timeout')) : Promise.resolve(Object.assign({}, cloud)); }, save(st) { cloud = Object.assign({}, st); return true; } };
+    const q = createRouteQuota({ strict: true, adapter: flaky, dayCap: 100, now: () => clock, retryMs: 60000 });
+    await q.init();
+    const r1 = q.tryConsume();
+    ok(!r1.ok && r1.reason === 'store' && q.snapshot().day === 0, 'strict: store unread -> refused, nothing counted');
+    clock += 61000; q.tryConsume(); await new Promise((r) => setTimeout(r, 0));
+    ok(q.isSynced() && q.tryConsume().ok && cloud.dayCount === 4, 'strict: after a good read calls pass and are written');
+    let good = true; const w = { load() { return Promise.resolve(null); }, save() { return Promise.resolve(good); } };
+    const q2 = createRouteQuota({ strict: true, adapter: w, dayCap: 100, now: () => now });
+    await q2.init(); await new Promise((r) => setTimeout(r, 0));
+    good = false; ok(q2.tryConsume().ok, 'strict: a call passes while the store works');
+    await new Promise((r) => setTimeout(r, 0));
+    const r2 = q2.tryConsume();
+    ok(!r2.ok && r2.reason === 'store', 'strict: after a failed write the next call is refused');
+    good = true; let passed = false;
+    for (let k = 0; k < 4 && !passed; k++) { await new Promise((r) => setTimeout(r, 0)); passed = q2.tryConsume().ok; }   // refused calls retry the write
+    ok(passed, 'strict: once the retried write succeeds calls pass again');
+    const srv2 = fs.readFileSync(__dirname + '/../server.js', 'utf8');
+    ok((srv2.match(/strict: true/g) || []).length >= 2 && /gate\.reason === 'store'[\s\S]{0,300}sendJson\(503/.test(srv2), 'server: every Google SKU guard is strict; a store failure answers 503 (the page falls back)');
+  }
+
   // 7. Upstash adapter: an unreachable server rejects (not "empty"), so the guard cannot mistake it for a fresh store
   {
     const dead = createUpstashRedisAdapter({ url: 'https://127.0.0.1:1', token: 'x', timeoutMs: 1500 });
