@@ -316,8 +316,8 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   ok(p[0].speeds.length === 1 && p[0].speeds[0].speed === 'TRAFFIC_JAM', 'v3.10.145: parseRoutesResponse keeps the slow stretches');
   ok(!G.routesRequestBody({ lat: 1, lng: 2 }, { lat: 3, lng: 4 }, 0).extraComputations && G.routesRequestBody({ lat: 1, lng: 2 }, { lat: 3, lng: 4 }, 0, true).extraComputations[0] === 'TRAFFIC_ON_POLYLINE', 'v3.10.145: TRAFFIC_ON_POLYLINE only when asked');
   const f = src.slice(src.indexOf('async function fetchGoogleRoutes'), src.indexOf('function fallbackNote'));
-  ok(/if \(wantTraffic && !\(departInMin > 0\)\) \{ try \{ await permit\("routes_traffic", true\)/.test(f) && /if \(!traffic\) \{ try \{ await permit\("routes", quiet\)/.test(f), 'v3.10.145: the colours need their own quiet permit; without it the usual routes permit');
-  ok(/fetchGoogleRoutes\(from, S\.place\.loc, depart, true\)/.test(src) && /fetchGoogleRoutes\(from, S\.place\.loc, 0\)/.test(src), 'v3.10.145: colours on the first route only, a reroute stays a Pro request');
+  ok(/if \(wantTraffic && !\(departInMin > 0\)\) \{\s*try \{ await permit\("routes_traffic", true\)/.test(f) && /if \(!traffic\) \{ try \{ await permit\("routes", quiet\)/.test(f), 'v3.10.145: the colours need their own quiet permit; without it the usual routes permit');
+  ok(/fetchGoogleRoutes\(from, S\.place\.loc, depart, true\)/.test(src) && /fetchGoogleRoutes\(from, S\.place\.loc, 0, true\)/.test(src), 'v3.10.145/148: colours on the route and (v3.10.148) on a reroute, under the routes_traffic cap');
   ok(/if \(j\.e <= i && !j\.gone\) \{ j\.line\.setMap\(null\)/.test(src), 'v3.10.145: a passed jam line is hidden');
 }
 
@@ -345,7 +345,16 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   p = G.pickBetter([mk(north, 1000)], east, 1400);
   ok(p.same === null && p.better && p.better.gainSec === 400, 'v3.10.146: no fresh time for our roads -> compared with our live estimate');
   const cb = src.slice(src.indexOf('async function checkBetterRoute'), src.indexOf('function showBetter'));
-  ok(/< 600000/.test(cb) && />= 6\)/.test(cb) && /restSec < 720/.test(cb) && /fetchGoogleRoutes\(S\.carPos, S\.place\.loc, 0, false, true\)/.test(cb), 'v3.10.146: every 10 min, at most 6 a trip, only with 12+ min left, quiet Pro request without colours');
+  ok(/< 600000/.test(cb) && />= 6\)/.test(cb) && /restSec < 720/.test(cb) && /fetchGoogleRoutes\(S\.carPos, S\.place\.loc, 0, true, true\)/.test(cb) && /rt\.speeds = remapSpeeds\(pick\.sameRoute, rt\.coords, S\.segIdx\)/.test(cb), 'v3.10.146/148: every 10 min, at most 6 a trip, only with 12+ min left, quiet; v3.10.148 refreshes the colours on the same roads');
+  {
+    const cur = []; for (let k = 0; k <= 40; k++) cur.push({ lat: 41.7, lng: 44.8 + k * 0.0005 });
+    const fresh = { coords: cur.slice(10).map((c) => ({ lat: c.lat + 0.00005, lng: c.lng })), speeds: [{ s: 5, e: 12, speed: 'TRAFFIC_JAM' }] };
+    const m = G.remapSpeeds(fresh, cur, 8);
+    ok(m.length === 1 && m[0].s >= 14 && m[0].s <= 15 && m[0].e >= 22 && m[0].e <= 23 && m[0].speed === 'TRAFFIC_JAM', 'v3.10.148: fresh jam moved onto the current route points: ' + JSON.stringify(m));
+    ok(G.remapSpeeds({ coords: [{ lat: 42, lng: 45 }, { lat: 42, lng: 45.01 }], speeds: [{ s: 0, e: 1, speed: 'SLOW' }] }, cur, 0).length === 0, 'v3.10.148: a stretch off our route is dropped');
+    const pb = G.pickBetter([{ coords: cur, durationSec: 900, speeds: [] }], cur, 1000);
+    ok(pb.sameRoute && pb.sameRoute.durationSec === 900, 'v3.10.148: pickBetter hands back the fresh same-road route');
+  }
   ok(/S\.betterTimer = setTimeout\(hideBetter, 20000\)/.test(src) && /el\.addEventListener\("click", \(e\) => \{ e\.stopPropagation\(\); takeBetter\(\); \}\)/.test(src), 'v3.10.146: the offer goes away after 20 s; the tap does not reach the map');
   const css = fs.readFileSync(__dirname + '/../style.css', 'utf8');
   ok(/\.gmap-better \{[^}]*min-height: 48px/.test(css) && !/\.gmap-better[^}]*backdrop-filter/.test(css), 'v3.10.146: offer button 48 px tall, no blur');

@@ -492,15 +492,29 @@
    *  the current one: { same: fresh seconds for the current roads or null, better: { route, gainSec } or null }. A route
    *  counts as better at 5 min and 10 % faster than the current roads. */
   function pickBetter(routes, restCoords, restSec) {
-    let same = null, best = null;
+    let same = null, sameRoute = null, best = null;
     (routes || []).forEach((r) => {
       if (!r || !r.coords || !(r.durationSec > 0)) return;
-      if (routeOverlap(r.coords, restCoords) >= 0.9) { if (same == null || r.durationSec < same) same = r.durationSec; }
+      if (routeOverlap(r.coords, restCoords) >= 0.9) { if (same == null || r.durationSec < same) { same = r.durationSec; sameRoute = r; } }
       else if (!best || r.durationSec < best.durationSec) best = r;
     });
     const ref = same != null ? same : restSec;
     const gain = best ? ref - best.durationSec : 0;
-    return { same, better: best && gain >= 300 && gain >= 0.1 * ref ? { route: best, gainSec: gain } : null };
+    return { same, sameRoute, better: best && gain >= 300 && gain >= 0.1 * ref ? { route: best, gainSec: gain } : null };
+  }
+
+  /** v3.10.148: the slow stretches of a fresh route moved onto the current route's points (from index `from` on), so the
+   *  colours follow the live traffic without replacing the route (no new turn list, no repeated voice prompts). */
+  function remapSpeeds(fresh, coords, from) {
+    const out = [];
+    let k = Math.max(0, from | 0);
+    (fresh && fresh.speeds || []).forEach((x) => {
+      const a = nearestOnPolyline(fresh.coords[x.s], coords, k), b = nearestOnPolyline(fresh.coords[x.e], coords, Math.max(0, a.i));
+      if (a.i < 0 || b.i < 0 || a.d > 30 || b.d > 30) return;
+      const e = Math.min(coords.length - 1, b.i + 1);
+      if (e > a.i) { out.push({ s: a.i, e, speed: x.speed }); k = a.i; }
+    });
+    return out;
   }
 
   /** v3.10.146: the car moves (> 4 m/s, so the GPS heading is real) more than 60 deg away from its nearest route segment. */
@@ -1560,7 +1574,12 @@
   async function fetchGoogleRoutes(from, to, departInMin, wantTraffic, quiet) {
     const fail = (code) => { const e = new Error("Routes: " + code); e.code = code; return e; };
     let traffic = false;
-    if (wantTraffic && !(departInMin > 0)) { try { await permit("routes_traffic", true); traffic = true; } catch (_) {} }
+    if (wantTraffic && !(departInMin > 0)) {
+      try { await permit("routes_traffic", true); traffic = true; }
+      catch (e) {   // v3.10.148: say once why the route has no colours (no voice: a quiet line at the bottom)
+        if (isCap(e) && !S.trafficCapSaid) { S.trafficCapSaid = true; setStatus("საცობის ფერები მარშრუტზე: " + (/month/.test(e.code) ? "თვის" : "დღის") + " ლიმიტი ამოიწურა, ნაჩვენებია 🚦 ფენა", 7000); }
+      }
+    }
     if (!traffic) { try { await permit("routes", quiet); } catch (e) { throw fail(e.code || "permit"); } }
     if (!S.key) throw fail("no-key");
     const ctrl = new AbortController();
@@ -1753,12 +1772,13 @@
     if (restSec < 720 || remainM < 3000) return;
     S.betterBusy = true; S.betterAt = Date.now(); S.betterChecks = (S.betterChecks || 0) + 1;
     try {
-      const routes = await fetchGoogleRoutes(S.carPos, S.place.loc, 0, false, true);
+      const routes = await fetchGoogleRoutes(S.carPos, S.place.loc, 0, true, true);   // v3.10.148: with colours, to refresh them
       if (!S.navigating || S.routes[S.routeIdx] !== rt || S.rerouting) return;
       const pick = pickBetter(routes, rt.coords.slice(Math.max(0, S.segIdx)), restSec);
       if (pick.same != null && remainM > 0) {   // the same roads, fresh traffic: the arrival time follows Google again
         rt.durationSec = pick.same * total / remainM;
         if (S.pace) S.pace.reset();
+        if (pick.sameRoute && pick.sameRoute.trafficLine) { rt.speeds = remapSpeeds(pick.sameRoute, rt.coords, S.segIdx); rt.trafficLine = true; drawRoutes(); }
         updateEta();
       }
       if (pick.better) showBetter(pick.better);
@@ -1875,7 +1895,7 @@
     try {
       let routes, note = "";
       try {
-        routes = await fetchGoogleRoutes(from, S.place.loc, 0);
+        routes = await fetchGoogleRoutes(from, S.place.loc, 0, true);   // v3.10.148: a reroute keeps the colours (own cap)
       } catch (ge) {
         console.warn("[GMap] Reroute Routes API:", ge && ge.message);
         const o = await fetchRoute(from, S.place.loc);
@@ -2377,7 +2397,7 @@
     } else { document.body.classList.remove("gmap-loading"); needOurMap(); }   // v3.10.133: no Google map at the start: no logo
   }
 
-  const api = { init, open, close, isOpen: () => S.open, isEnabled: () => S.enabled, camMoves: () => S.camCount, firstTilesMs: () => S.firstTilesMs || null, isVector: () => !!S.vector, tilt: () => (S.map && S.map.getTilt ? Math.round(S.map.getTilt() || 0) : 0), renderType: () => (S.map && S.map.getRenderingType ? String(S.map.getRenderingType() || "") : ""), gpuOn: () => !!S.gpuOn, mainMapIsGoogle, MAIN_MAP_KEY, selectMap, lookOf, placesHidden: () => cleanOn(), togglePlaces, look: () => S.look || "3d", shownMap, currentMainMap, MAP_KINDS, gpuPlan, openWithQuery, openWithDestination, focusPlace, SIDE_PROXIES, mapKey, distToPolylineM, nearestOnPolyline, createOffRouteTracker, createVoiceCues, nearestChargers, createCarGlide, aheadPoint, mapOptions, cameraNeedsUpdate, createFpsMeter, createTrafficGovernor, scaledBoxStyle, capText, warnText, decodePolyline, parseRoutesResponse, routesRequestBody, nextStepIndex, fmtDist, hazardLine, whenText, planState, nearForm, routeWeatherPoints, weatherHazard, hazardText, addRecent, thenPhrase, thenIsClose, autoZoom, sideShouldHide, maneuverIcon, routeCum, remainingOnRoute, etaInfo, pointAlong, routeSnap, slowStretches, wrongWay, routeOverlap, pickBetter, createPaceTracker, liveRemainSec, SNAP_M, stepAlongs, nextStepAlong, distToStep, hasArrived, parseSavedNav, buildLoaderUrl, createDebouncer, osrmUrl, summarizeRoute, mapStyles, bearing, meters, CATEGORIES };
+  const api = { init, open, close, isOpen: () => S.open, isEnabled: () => S.enabled, camMoves: () => S.camCount, firstTilesMs: () => S.firstTilesMs || null, isVector: () => !!S.vector, tilt: () => (S.map && S.map.getTilt ? Math.round(S.map.getTilt() || 0) : 0), renderType: () => (S.map && S.map.getRenderingType ? String(S.map.getRenderingType() || "") : ""), gpuOn: () => !!S.gpuOn, mainMapIsGoogle, MAIN_MAP_KEY, selectMap, lookOf, placesHidden: () => cleanOn(), togglePlaces, look: () => S.look || "3d", shownMap, currentMainMap, MAP_KINDS, gpuPlan, openWithQuery, openWithDestination, focusPlace, SIDE_PROXIES, mapKey, distToPolylineM, nearestOnPolyline, createOffRouteTracker, createVoiceCues, nearestChargers, createCarGlide, aheadPoint, mapOptions, cameraNeedsUpdate, createFpsMeter, createTrafficGovernor, scaledBoxStyle, capText, warnText, decodePolyline, parseRoutesResponse, routesRequestBody, nextStepIndex, fmtDist, hazardLine, whenText, planState, nearForm, routeWeatherPoints, weatherHazard, hazardText, addRecent, thenPhrase, thenIsClose, autoZoom, sideShouldHide, maneuverIcon, routeCum, remainingOnRoute, etaInfo, pointAlong, routeSnap, slowStretches, wrongWay, routeOverlap, pickBetter, remapSpeeds, createPaceTracker, liveRemainSec, SNAP_M, stepAlongs, nextStepAlong, distToStep, hasArrived, parseSavedNav, buildLoaderUrl, createDebouncer, osrmUrl, summarizeRoute, mapStyles, bearing, meters, CATEGORIES };
   if (typeof document !== "undefined") {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => init());
     else init();
