@@ -893,12 +893,17 @@
     applyTraffic();
   }
 
+  /** v3.10.147 (Samvel's car photo, satellite): while navigating on a route that has its own traffic colours, the whole-map
+   *  traffic layer stays off: the coloured streets all around hid the route. A tap on 🚦 brings it back for this visit. */
+  function routeHasColors() { const r = S.routes[S.routeIdx]; return !!(S.navigating && r && r.trafficLine); }
+
   function applyTraffic() {
-    const show = S.trafficOn && !S.trafficPaused;
+    const byRoute = routeHasColors() && !S.trafficManual;
+    const show = S.trafficOn && !S.trafficPaused && !byRoute;
     if (S.traffic && S.trafficShown !== show) { S.traffic.setMap(show ? S.map : null); S.trafficShown = show; }
     else if (S.traffic && show) S.traffic.setMap(S.map);
     const b = $("gmap-btn-traffic");
-    if (b) { b.classList.toggle("active", S.trafficOn); b.classList.toggle("paused", S.trafficOn && !!S.trafficPaused); }
+    if (b) { b.classList.toggle("active", S.trafficOn); b.classList.toggle("paused", S.trafficOn && (!!S.trafficPaused || byRoute)); }
   }
 
   /** v3.10.123: once per GPS fix, the traffic auto-pause (only for the 3D map while following; ?gtrafficauto=0 turns it off). */
@@ -1576,6 +1581,7 @@
     }
     const routes = parseRoutesResponse(await r.json());
     if (!routes.length) { const e = new Error("Routes: no route"); e.code = "empty"; throw e; }
+    if (traffic) routes.forEach((rt) => { rt.trafficLine = true; });   // v3.10.147: the colours were asked for (none = all free)
     return routes;
   }
 
@@ -1601,7 +1607,12 @@
       S.routeLines.push(l);
     });
     const sel = S.routes[S.routeIdx];
-    S.selLines = [
+    // v3.10.147 (car photo): with its own traffic colours or while driving the route is a solid line with a casing (white
+    // on satellite), so it stands out from the streets around; the see-through thin line stays for the preview without colours
+    S.selLines = sel.trafficLine || S.navigating ? [
+      new Polyline({ path: sel.coords, map: S.map, strokeColor: S.look === "sat" ? "#ffffff" : "#0f172a", strokeOpacity: S.look === "sat" ? 0.9 : 0.55, strokeWeight: 10, zIndex: 10, clickable: false }),
+      new Polyline({ path: sel.coords, map: S.map, strokeColor: "#3e6ae1", strokeOpacity: 0.95, strokeWeight: 6, zIndex: 11, clickable: false }),
+    ] : [
       new Polyline({ path: sel.coords, map: S.map, strokeColor: "#3e6ae1", strokeOpacity: 0.7, strokeWeight: 4, zIndex: 11 }),
     ];
     S.routeLines.push(...S.selLines);
@@ -1613,6 +1624,7 @@
       return { line, e: x.e };
     });
     S.trimSeg = -1;
+    applyTraffic();
     if (S.navigating && S.carPos) { const nr = nearestOnPolyline(S.carPos, sel.coords); if (nr.i >= 0 && nr.d <= OFF_ROUTE_M) trimPassed(S.carPos, sel.coords, nr.i); }
   }
 
@@ -1842,6 +1854,7 @@
     if (was && S.map && S.routes.length) drawRoutes();   // the alternatives come back with the route card
     S.offRouteTracker = null;
     S.pace = null;
+    if (S.map) applyTraffic();   // v3.10.147: the whole-map traffic comes back if the driver had it on
     hideBetter();
     S.voice = null;
     if (typeof window !== "undefined") window.__gmapNavigating = false;
@@ -2230,7 +2243,7 @@
     });
     on("gmap-btn-traffic", "click", () => {
       // v3.10.123: a tap while the layer is auto-paused shows it again and keeps it for this visit (no more auto-pause)
-      if (S.trafficOn && S.trafficPaused) { S.trafficPaused = false; S.trafficManual = true; applyTraffic(); return; }
+      if (S.trafficOn && (S.trafficPaused || (routeHasColors() && !S.trafficManual))) { S.trafficPaused = false; S.trafficManual = true; applyTraffic(); return; }
       S.trafficOn = !S.trafficOn;
       try { localStorage.setItem("gmapTraffic2", S.trafficOn ? "1" : "0"); } catch (_) {}
       applyTraffic();

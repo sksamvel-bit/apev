@@ -351,6 +351,14 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   ok(/\.gmap-better \{[^}]*min-height: 48px/.test(css) && !/\.gmap-better[^}]*backdrop-filter/.test(css), 'v3.10.146: offer button 48 px tall, no blur');
 }
 
+// ---- v3.10.147: car photo (satellite): the whole-map traffic hid the route ----
+{
+  ok(/const byRoute = routeHasColors\(\) && !S\.trafficManual;\s*const show = S\.trafficOn && !S\.trafficPaused && !byRoute;/.test(src), 'v3.10.147: whole-map traffic off while driving a route with its own colours (a 🚦 tap overrides)');
+  ok(/if \(traffic\) routes\.forEach\(\(rt\) => \{ rt\.trafficLine = true; \}\)/.test(src), 'v3.10.147: only routes asked with colours switch the layer off (reroute/cap: the layer stays as chosen)');
+  const dr = src.slice(src.indexOf('function drawRoutes'), src.indexOf('function renderRouteOptions'));
+  ok(/sel\.trafficLine \|\| S\.navigating \?/.test(dr) && /S\.look === "sat" \? "#ffffff"/.test(dr) && /strokeWeight: 10/.test(dr) && /applyTraffic\(\);/.test(dr), 'v3.10.147: solid route with a casing (white on satellite) while driving; drawRoutes re-applies the traffic rule');
+}
+
 // v3.10.102: Google route line thin + see-through, no white casing, so the traffic colours under it stay visible
 ok(/strokeColor: "#3e6ae1", strokeOpacity: 0\.7, strokeWeight: 4/.test(src) && !/strokeColor: "#ffffff", strokeOpacity: 1, strokeWeight: 10/.test(src), 'v3.10.102: route line does not hide Google traffic');
 
