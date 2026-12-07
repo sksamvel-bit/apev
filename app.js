@@ -142,7 +142,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.150";
+const APP_VERSION = "3.10.151";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -2624,8 +2624,31 @@ function initRemoteSession() {
       return "voices " + v.length + "  georgian " + (ka.length ? "YES (" + ka[0].name + ")" : "NO") + "  langs " + (langs || "-");
     } catch (_) { return "voices: n/a"; }
   }
+  // v3.10.151 (Samvel: "I tap 5 times and it shows there"): today's Google counters against our caps, and why (start / reroute /
+  // check / reload / plan). Read from /api/google-usage only while the HUD is open: on open and every 30 s (one small request).
+  let gUsage = null, gUsageAt = 0, gUsageBusy = false;
+  function fetchGoogleUsage() {
+    if (gUsageBusy || (gUsageAt && Date.now() - gUsageAt < 30000)) return;
+    gUsageBusy = true;
+    fetch("/api/google-usage", { cache: "no-store", credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
+      .then((j) => { gUsage = j; }, (e) => { gUsage = { error: (e && e.message) || "error" }; })
+      .then(() => { gUsageAt = Date.now(); gUsageBusy = false; });
+  }
+  function googleLines(u) {
+    if (!u) return ["google: reading..."];
+    if (u.error || !u.usage) return ["google: n/a (" + (u.error || "no data") + ")"];
+    const g = u.usage, names = [["routes_traffic", "traffic"], ["routes", "routes"], ["mapload", "map"], ["autocomplete", "search"], ["details", "det"], ["nearby", "near"]];
+    const day = names.filter(([k]) => g[k]).map(([k, n]) => n + " " + g[k].day + "/" + g[k].dayCap).join("  ");
+    const why = {};
+    ["routes_traffic", "routes"].forEach((k) => { const r = (g[k] && g[k].dayReasons) || {}; Object.keys(r).forEach((x) => { why[x] = (why[x] || 0) + r[x]; }); });
+    const whyTxt = Object.keys(why).map((x) => x + " " + why[x]).join("  ") || "-";
+    const mon = (k) => (g[k] ? g[k].month + "/" + g[k].monthCap : "-");
+    return ["google day: " + day, "routes why: " + whyTxt + "   month: traffic " + mon("routes_traffic") + "  routes " + mon("routes")];
+  }
   function render() {
     if (!el || window.__benchActive) return;   // the HUD itself must not load the test
+    fetchGoogleUsage();
     const ours = !!(window.map && window.carMarker);   // v3.10.144: under the Google map our map may not exist at all
     const d = window.__dbg || { fixes: [] }, fx = d.fixes, now = Date.now();
     const last = fx[fx.length - 1], prev = fx[fx.length - 2];
@@ -2648,6 +2671,7 @@ function initRemoteSession() {
     if (cam) { el._fc = cam.frameCount; el._ft = now; }
     const lines = [
       "v" + APP_VERSION + " DEBUG" + (PERF.lite ? " LITE" : "") + "  fixes:" + fx.length + "  age:" + (last ? f((now - last.t) / 1000) : "-") + "s",
+      ...googleLines(gUsage),
       "last fix: acc " + f(last && last.acc, 0) + "m  spd " + f(last && last.spd) + "  hdg " + f(last && last.hdg, 0),
       "gap " + f(dt) + "s  jump " + f(dist) + "m  => " + (dt && dist != null ? f(dist / dt * 3.6, 0) : "-") + " km/h",
       "follow " + isFollowCar + "  mode " + currentMapOrientation + "  fps " + f(fps, 0) + "  render " + f(rfps, 0) + "/s",
@@ -2760,6 +2784,7 @@ function initRemoteSession() {
       timer = setInterval(render, 250);
     } else if (!on && el) {
       clearInterval(timer); el.remove(); el = null;
+      gUsageAt = 0;   // the next open reads fresh counters
       if (benchBtn) { benchBtn.remove(); benchBtn = null; }
       const sb = document.getElementById("bench-suite-btn"); if (sb) sb.remove();
     }

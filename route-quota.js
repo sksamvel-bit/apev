@@ -116,9 +116,23 @@ function createUpstashRedisAdapter(opts) {
   return api;
 }
 
+const REASON_RE = /^[a-z]{1,12}$/;
+/** Adds two per-reason count maps (only well-formed keys, at most 12). */
+function addReasons(a, b) {
+  const out = {};
+  for (const m of [a, b]) {
+    if (!m || typeof m !== 'object') continue;
+    for (const k of Object.keys(m)) {
+      if (!REASON_RE.test(k) || (!(k in out) && Object.keys(out).length >= 12)) continue;
+      out[k] = (out[k] | 0) + (m[k] | 0);
+    }
+  }
+  return out;
+}
+
 function createRouteQuota(opts) {
   const o = Object.assign({ file: null, adapter: null, dayCap: 100, monthCap: 4000, now: () => Date.now() }, opts || {});
-  let st = { day: '', dayCount: 0, month: '', monthCount: 0 };
+  let st = { day: '', dayCount: 0, month: '', monthCount: 0, dayReasons: {} };
   const adapter = o.adapter || (o.file ? createFileAdapter(o.file) : null);
   const retryMs = o.retryMs || 60000;
   // Nothing is written to the store until its state has been read once. Before that the guard still counts in memory:
@@ -136,8 +150,8 @@ function createRouteQuota(opts) {
   function merge(stored) {
     if (!stored || typeof stored !== 'object') return;
     if (stored.day) {
-      if (stored.day === st.day) st.dayCount += stored.dayCount | 0;
-      else if (!st.day || stored.day > st.day) { st.day = String(stored.day); st.dayCount = stored.dayCount | 0; }
+      if (stored.day === st.day) { st.dayCount += stored.dayCount | 0; st.dayReasons = addReasons(stored.dayReasons, st.dayReasons); }
+      else if (!st.day || stored.day > st.day) { st.day = String(stored.day); st.dayCount = stored.dayCount | 0; st.dayReasons = addReasons(stored.dayReasons, {}); }
     }
     if (stored.month) {
       if (stored.month === st.month) st.monthCount += stored.monthCount | 0;
@@ -162,7 +176,7 @@ function createRouteQuota(opts) {
 
   function roll() {
     const s = tbilisiStamp(o.now());
-    if (st.day !== s.day) { st.day = s.day; st.dayCount = 0; }
+    if (st.day !== s.day) { st.day = s.day; st.dayCount = 0; st.dayReasons = {}; }
     if (st.month !== s.month) { st.month = s.month; st.monthCount = 0; }
   }
 
@@ -181,7 +195,9 @@ function createRouteQuota(opts) {
   }
 
   return {
-    tryConsume() {
+    /** reason (v3.10.151, optional): why the page asked (start / reroute / check / reload / plan), counted per day next to the
+     *  total so /api/google-usage shows where today's calls went. Only a short lowercase word is kept. */
+    tryConsume(reason) {
       if (!synced && !loading && o.now() - lastLoad >= retryMs) load();
       roll();
       if (strict && !synced) return { ok: false, reason: 'store', day: st.dayCount, month: st.monthCount };
@@ -189,10 +205,14 @@ function createRouteQuota(opts) {
       // month first: when both are used up, "resets tomorrow" would be wrong (tomorrow is still blocked by the month)
       if (st.monthCount >= o.monthCap) return { ok: false, reason: 'month', day: st.dayCount, month: st.monthCount };
       if (st.dayCount >= o.dayCap) return { ok: false, reason: 'day', day: st.dayCount, month: st.monthCount };
-      st.dayCount++; st.monthCount++; save();
+      st.dayCount++; st.monthCount++;
+      if (typeof reason === 'string' && REASON_RE.test(reason) && (reason in st.dayReasons || Object.keys(st.dayReasons).length < 12)) {
+        st.dayReasons[reason] = (st.dayReasons[reason] | 0) + 1;
+      }
+      save();
       return { ok: true, day: st.dayCount, month: st.monthCount };
     },
-    snapshot() { roll(); return { day: st.dayCount, month: st.monthCount, dayCap: o.dayCap, monthCap: o.monthCap }; },
+    snapshot() { roll(); return { day: st.dayCount, month: st.monthCount, dayCap: o.dayCap, monthCap: o.monthCap, dayReasons: Object.assign({}, st.dayReasons) }; },
     init() { return readyPromise; },
     ready: readyPromise,
     isSynced() { return synced; },

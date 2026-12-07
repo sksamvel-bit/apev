@@ -1459,11 +1459,12 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/google-permit' || pathname === '/api/route-permit') {
     res.setHeader('Cache-Control', 'no-store');
     const sendJson = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
-    const sku = pathname === '/api/route-permit' ? 'routes' : new URL(req.url, 'http://x').searchParams.get('sku');
+    const permitParams = new URL(req.url, 'http://x').searchParams;
+    const sku = pathname === '/api/route-permit' ? 'routes' : permitParams.get('sku');
     const quota = Object.prototype.hasOwnProperty.call(GOOGLE_QUOTAS, sku) ? GOOGLE_QUOTAS[sku] : null;
     if (!quota) return sendJson(400, { error: 'bad-sku' });
     if (RAW_PINS.length > 0 && !isAuthenticated(req) && !PHONE_SKUS.has(sku)) return sendJson(401, { error: 'pin' });
-    const gate = quota.tryConsume();
+    const gate = quota.tryConsume(permitParams.get('reason') || '');   // v3.10.151: why (start/reroute/check/reload/plan), per day
     const snap = quota.snapshot();
     const resets = quotaResetDates(Date.now());
     if (!gate.ok && gate.reason === 'store') {

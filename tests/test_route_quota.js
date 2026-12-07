@@ -32,7 +32,7 @@ ok(!/console\.(log|warn|error)\([^)]*ROUTES_KEY/.test(srv), 'routes key is never
 ok(!/'route-quota\.js'/.test(srv.match(/STATIC_WHITELIST = new Set\(\[([\s\S]*?)\]\)/)[1]), 'route-quota.js is not served to browsers');
 const cli = fs.readFileSync(__dirname + '/../gmap.js', 'utf8');
 ok(/pathname === '\/api\/route-permit'/.test(srv) && !/PUBLIC_AUTH_PATHS[^;]*route-permit/.test(srv), 'server has /api/route-permit behind the PIN gate');
-ok(/pathname === '\/api\/google-permit'[\s\S]*?quota\.tryConsume\(\)/.test(srv) && /routes: ROUTE_QUOTA/.test(srv), 'the permit endpoint spends one call of the SKU cap (routes = the existing route guard)');
+ok(/pathname === '\/api\/google-permit'[\s\S]*?quota\.tryConsume\(/.test(srv) && /routes: ROUTE_QUOTA/.test(srv), 'the permit endpoint spends one call of the SKU cap (routes = the existing route guard)');
 ok(!/PUBLIC_AUTH_PATHS[^;]*google-(permit|usage)/.test(srv), '/api/google-permit and /api/google-usage are behind the PIN gate');
 {
   // every cap stays under Google's free monthly usage, even if the daily cap is used up on every day of a 31-day month
@@ -47,7 +47,7 @@ ok(!/PUBLIC_AUTH_PATHS[^;]*google-(permit|usage)/.test(srv), '/api/google-permit
 }
 {
   const f = cli.slice(cli.indexOf('async function fetchGoogleRoutes'), cli.indexOf('function fallbackNote'));
-  ok(f.indexOf('permit("routes", quiet)') > -1 && f.indexOf('permit("routes", quiet)') < f.indexOf('routes.googleapis.com'), 'browser asks the server for a permit before every Routes call (cap stays server-side)');
+  ok(f.indexOf('permit("routes", quiet, reason)') > -1 && f.indexOf('permit("routes", quiet, reason)') < f.indexOf('routes.googleapis.com'), 'browser asks the server for a permit before every Routes call (cap stays server-side)');
   const pre = (call, sku) => { const i = cli.indexOf(call); return i > -1 && cli.lastIndexOf('permit("' + sku + '")', i) > cli.lastIndexOf('async function', i); };
   ok(pre('fetchAutocompleteSuggestions(', 'autocomplete') && pre('fetchFields(', 'details'), 'search and place details each ask for a permit first');
   ok(!cli.includes('searchNearby('), 'the ⚡ chip no longer calls Google Nearby Search (Pro): it shows our own charger database');
@@ -199,4 +199,38 @@ ok(!/PUBLIC_AUTH_PATHS[^;]*google-(permit|usage)/.test(srv), '/api/google-permit
   const rem = fs.readFileSync(__dirname + '/../remote.html', 'utf8');
   ok(/googlePermit\('autocomplete'\)[\s\S]*?places:autocomplete/.test(rem) && /googlePermit\('details'\)[\s\S]*?'X-Goog-FieldMask': 'formattedAddress,location'/.test(rem), 'v3.10.103: phone asks a permit before each Google call; details with Essentials fields only');
   ok(/source: 'gmaps'/.test(rem) && /\/api\/search\?q=/.test(rem) && /textContent = 'Google Maps'/.test(rem), 'v3.10.103: Google place goes to the car Google mode; OSM search stays as fallback; Google attribution shown');
+}
+
+// v3.10.151: each permit says why (start / reroute / check / reload / plan); the reasons are counted per day and survive the store
+{
+  let clock = Date.UTC(2026, 11, 7, 6, 0, 0);
+  const saved = [];
+  const store = { name: 'mock', load() { return { day: '2026-12-07', dayCount: 2, month: '2026-12', monthCount: 10, dayReasons: { start: 2 } }; }, save(s) { saved.push(JSON.parse(JSON.stringify(s))); return true; } };
+  const q = createRouteQuota({ adapter: store, dayCap: 25, now: () => clock });
+  q.tryConsume('start'); q.tryConsume('check'); q.tryConsume('check'); q.tryConsume('reroute'); q.tryConsume(); q.tryConsume('Bad Word!');
+  const snap = q.snapshot();
+  ok(snap.day === 8 && snap.dayReasons.start === 3 && snap.dayReasons.check === 2 && snap.dayReasons.reroute === 1 && Object.keys(snap.dayReasons).length === 3,
+    'v3.10.151: reasons counted per day on top of the stored ones; a missing or malformed reason only counts in the total: ' + JSON.stringify(snap.dayReasons));
+  ok(saved.length > 0 && saved[saved.length - 1].dayReasons.check === 2, 'v3.10.151: the reasons are written to the store with the counts');
+  clock += 24 * 3600 * 1000;
+  ok(JSON.stringify(q.snapshot().dayReasons) === '{}' && q.snapshot().month === 16, 'v3.10.151: a new day starts with no reasons; the month total goes on');
+  const srv4 = fs.readFileSync(__dirname + '/../server.js', 'utf8');
+  ok(/quota\.tryConsume\(permitParams\.get\('reason'\) \|\| ''\)/.test(srv4), 'v3.10.151: the permit endpoint passes ?reason= to the counter');
+  const gm = fs.readFileSync(__dirname + '/../gmap.js', 'utf8');
+  ok(/"&reason=" \+ encodeURIComponent\(reason\)/.test(gm) && /0, true, true, "check"\)/.test(gm) && /0, true, false, "reroute"\)/.test(gm) &&
+    /routeToPlace\(undefined, "reload"\)/.test(gm) && /, "plan"\);/.test(gm) && /reason : "start"/.test(gm), 'v3.10.151: the page names start / reroute / check / reload / plan');
+}
+
+// v3.10.151: the debug HUD (5 taps on the speed) shows today's Google counters and the route reasons, read only while it is open
+{
+  const app = fs.readFileSync(__dirname + '/../app.js', 'utf8');
+  const a = app.indexOf('function googleLines(u)'), b = app.indexOf('function render()', a);
+  const googleLines = new Function(app.slice(a, b) + '; return googleLines;')();
+  const u = { usage: { routes_traffic: { day: 9, dayCap: 25, month: 17, monthCap: 800, dayReasons: { start: 2, check: 5 } }, routes: { day: 1, dayCap: 100, month: 8, monthCap: 4000, dayReasons: { check: 1 } },
+    mapload: { day: 2, dayCap: 300 }, autocomplete: { day: 5, dayCap: 300 }, details: { day: 3, dayCap: 300 }, nearby: { day: 0, dayCap: 120 } } };
+  const L = googleLines(u);
+  ok(L.length === 2 && /traffic 9\/25  routes 1\/100  map 2\/300  search 5\/300  det 3\/300  near 0\/120/.test(L[0]) && /start 2  check 6/.test(L[1]) && /traffic 17\/800  routes 8\/4000/.test(L[1]),
+    'v3.10.151: HUD lines: ' + L.join(' | '));
+  ok(/n\/a \(HTTP 401\)/.test(googleLines({ error: 'HTTP 401' })[0]) && googleLines(null)[0] === 'google: reading...', 'v3.10.151: HUD says plainly when the counters cannot be read');
+  ok(/fetchGoogleUsage\(\);/.test(app.slice(app.indexOf('function render()', a), app.indexOf('function render()', a) + 200)) && /Date\.now\(\) - gUsageAt < 30000/.test(app), 'v3.10.151: fetched only from the open HUD, at most every 30 s');
 }

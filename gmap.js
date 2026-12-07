@@ -728,9 +728,9 @@
   }
 
   /** Resolves with the permit; at a cap it shows the reason and throws an Error with code "cap:<sku>:<day|month>". */
-  async function permit(sku, quiet) {   // quiet (v3.10.145): no toast/voice on a cap or the 80 % warning (an optional extra)
-    let r, j = null;
-    try { r = await fetch("/api/google-permit?sku=" + sku, { cache: "no-store", credentials: "same-origin" }); }
+  async function permit(sku, quiet, reason) {   // quiet (v3.10.145): no toast/voice on a cap or the 80 % warning (an optional extra)
+    let r, j = null;   // reason (v3.10.151): why a route was asked for, counted per day on the server (/api/google-usage)
+    try { r = await fetch("/api/google-permit?sku=" + sku + (reason ? "&reason=" + encodeURIComponent(reason) : ""), { cache: "no-store", credentials: "same-origin" }); }
     catch (_) { const e = new Error("ლიმიტის სერვერი მიუწვდომელია, Google-ის მოთხოვნა არ გაიგზავნა"); e.code = "permit"; throw e; }
     try { j = await r.json(); } catch (_) {}
     if (!r.ok) {
@@ -1577,18 +1577,19 @@
   /** Traffic-aware routes. The server only counts (/api/route-permit enforces the daily/monthly cap); the browser then asks Google
    *  with the referrer-restricted Maps key. Google answers this request with 503 "Deadline expired" when it comes from Render,
    *  and with 200 from a desktop or the car's browser (verified 2026-10-19), so the call cannot stay on the server. */
-  /** wantTraffic (v3.10.145): only the first route of a trip asks for the traffic colours on the line, under their own quiet
-   *  cap (routes_traffic, 25/day, 800/month); past it, or for a reroute or a later departure, the usual Pro request. */
-  async function fetchGoogleRoutes(from, to, departInMin, wantTraffic, quiet) {
+  /** wantTraffic (v3.10.145, v3.10.148): every route of a trip (start, reroute, the 10-min faster-route check, a reload)
+   *  asks for the traffic colours on the line, under their own quiet cap (routes_traffic, 25/day, 800/month); past it, or
+   *  for a later departure, the usual Pro request. reason (v3.10.151) tells the server which of these it was. */
+  async function fetchGoogleRoutes(from, to, departInMin, wantTraffic, quiet, reason) {
     const fail = (code) => { const e = new Error("Routes: " + code); e.code = code; return e; };
     let traffic = false;
     if (wantTraffic && !(departInMin > 0)) {
-      try { await permit("routes_traffic", true); traffic = true; }
+      try { await permit("routes_traffic", true, reason); traffic = true; }
       catch (e) {   // v3.10.148: say once why the route has no colours (no voice: a quiet line at the bottom)
         if (isCap(e) && !S.trafficCapSaid) { S.trafficCapSaid = true; setStatus("საცობის ფერები მარშრუტზე: " + (/month/.test(e.code) ? "თვის" : "დღის") + " ლიმიტი ამოიწურა, ნაჩვენებია 🚦 ფენა", 7000); }
       }
     }
-    if (!traffic) { try { await permit("routes", quiet); } catch (e) { throw fail(e.code || "permit"); } }
+    if (!traffic) { try { await permit("routes", quiet, reason); } catch (e) { throw fail(e.code || "permit"); } }
     if (!S.key) throw fail("no-key");
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
@@ -1780,7 +1781,7 @@
     if (restSec < 720 || remainM < 3000) return;
     S.betterBusy = true; S.betterAt = Date.now(); S.betterChecks = (S.betterChecks || 0) + 1;
     try {
-      const routes = await fetchGoogleRoutes(S.carPos, S.place.loc, 0, true, true);   // v3.10.148: with colours, to refresh them
+      const routes = await fetchGoogleRoutes(S.carPos, S.place.loc, 0, true, true, "check");   // v3.10.148: with colours, to refresh them
       if (!S.navigating || S.routes[S.routeIdx] !== rt || S.rerouting) return;
       const pick = pickBetter(routes, rt.coords.slice(Math.max(0, S.segIdx)), restSec);
       if (pick.same != null && remainM > 0) {   // the same roads, fresh traffic: the arrival time follows Google again
@@ -1903,7 +1904,7 @@
     try {
       let routes, note = "";
       try {
-        routes = await fetchGoogleRoutes(from, S.place.loc, 0, true);   // v3.10.148: a reroute keeps the colours (own cap)
+        routes = await fetchGoogleRoutes(from, S.place.loc, 0, true, false, "reroute");   // v3.10.148: a reroute keeps the colours (own cap)
       } catch (ge) {
         console.warn("[GMap] Reroute Routes API:", ge && ge.message);
         const o = await fetchRoute(from, S.place.loc);
@@ -1941,7 +1942,7 @@
     if (!S.open || S.navigating) return;
     if (S.carPos && meters(S.carPos, saved) < NAV_NEAR_M) { try { localStorage.removeItem(NAV_KEY); } catch (_) {} return; }   // already there
     showPlace({ name: saved.name, address: saved.address, loc: { lat: saved.lat, lng: saved.lng } });
-    await routeToPlace();
+    await routeToPlace(undefined, "reload");
     if (!S.open || !S.place || !S.routes.length || S.navigating) return;
     startNavigation();
     setStatus("ნავიგაცია გაგრძელდა: " + saved.name, 4000);
@@ -2007,13 +2008,13 @@
     if (st !== "now" || S.place || S.planShown === p.t) return;
     S.planShown = p.t;
     showPlace({ name: p.name, address: p.fullName || "", loc: { lat: p.lat, lng: p.lng } });
-    await routeToPlace(Math.max(0, Math.round((p.departAt - Date.now()) / 60000)));
+    await routeToPlace(Math.max(0, Math.round((p.departAt - Date.now()) / 60000)), "plan");
     setStatus("📅 დაგეგმილი მგზავრობა: " + p.name + ", " + whenText(p.departAt), 9000);
     speak("დაგეგმილი მგზავრობა: " + p.name);
     fetch("/api/session/plan?code=" + encodeURIComponent(code), { method: "DELETE", credentials: "same-origin" }).catch(() => {});
   }
 
-  async function routeToPlace(departOverride) {
+  async function routeToPlace(departOverride, reason) {   // reason (v3.10.151): "reload" / "plan"; a tap or a search = "start"
     if (!S.place) return;
     const btn = $("gmap-card-go"), info = $("gmap-card-route");
     btn.disabled = true;
@@ -2024,7 +2025,7 @@
     try {
       let routes, note = "";
       try {
-        routes = await fetchGoogleRoutes(from, S.place.loc, depart, true);
+        routes = await fetchGoogleRoutes(from, S.place.loc, depart, true, false, typeof reason === "string" ? reason : "start");
       } catch (ge) {
         console.warn("[GMap] Routes API:", ge && ge.message);
         const o = await fetchRoute(from, S.place.loc);

@@ -331,8 +331,8 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   ok(p[0].speeds.length === 1 && p[0].speeds[0].speed === 'TRAFFIC_JAM', 'v3.10.145: parseRoutesResponse keeps the slow stretches');
   ok(!G.routesRequestBody({ lat: 1, lng: 2 }, { lat: 3, lng: 4 }, 0).extraComputations && G.routesRequestBody({ lat: 1, lng: 2 }, { lat: 3, lng: 4 }, 0, true).extraComputations[0] === 'TRAFFIC_ON_POLYLINE', 'v3.10.145: TRAFFIC_ON_POLYLINE only when asked');
   const f = src.slice(src.indexOf('async function fetchGoogleRoutes'), src.indexOf('function fallbackNote'));
-  ok(/if \(wantTraffic && !\(departInMin > 0\)\) \{\s*try \{ await permit\("routes_traffic", true\)/.test(f) && /if \(!traffic\) \{ try \{ await permit\("routes", quiet\)/.test(f), 'v3.10.145: the colours need their own quiet permit; without it the usual routes permit');
-  ok(/fetchGoogleRoutes\(from, S\.place\.loc, depart, true\)/.test(src) && /fetchGoogleRoutes\(from, S\.place\.loc, 0, true\)/.test(src), 'v3.10.145/148: colours on the route and (v3.10.148) on a reroute, under the routes_traffic cap');
+  ok(/if \(wantTraffic && !\(departInMin > 0\)\) \{\s*try \{ await permit\("routes_traffic", true, reason\)/.test(f) && /if \(!traffic\) \{ try \{ await permit\("routes", quiet, reason\)/.test(f), 'v3.10.145: the colours need their own quiet permit; without it the usual routes permit');
+  ok(/fetchGoogleRoutes\(from, S\.place\.loc, depart, true, false, typeof reason === "string" \? reason : "start"\)/.test(src) && /fetchGoogleRoutes\(from, S\.place\.loc, 0, true, false, "reroute"\)/.test(src), 'v3.10.145/148: colours on the route and (v3.10.148) on a reroute, under the routes_traffic cap');
   ok(/if \(j\.gone\) return;\s*if \(j\.e <= i\) \{ j\.line\.setMap\(null\)/.test(src), 'v3.10.145: a passed jam line is hidden');
 }
 
@@ -360,7 +360,7 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   p = G.pickBetter([mk(north, 1000)], east, 1400);
   ok(p.same === null && p.better && p.better.gainSec === 400, 'v3.10.146: no fresh time for our roads -> compared with our live estimate');
   const cb = src.slice(src.indexOf('async function checkBetterRoute'), src.indexOf('function showBetter'));
-  ok(/< 600000/.test(cb) && />= 6\)/.test(cb) && /restSec < 720/.test(cb) && /fetchGoogleRoutes\(S\.carPos, S\.place\.loc, 0, true, true\)/.test(cb) && /rt\.speeds = remapSpeeds\(pick\.sameRoute, rt\.coords, S\.segIdx\)/.test(cb), 'v3.10.146/148: every 10 min, at most 6 a trip, only with 12+ min left, quiet; v3.10.148 refreshes the colours on the same roads');
+  ok(/< 600000/.test(cb) && />= 6\)/.test(cb) && /restSec < 720/.test(cb) && /fetchGoogleRoutes\(S\.carPos, S\.place\.loc, 0, true, true, "check"\)/.test(cb) && /rt\.speeds = remapSpeeds\(pick\.sameRoute, rt\.coords, S\.segIdx\)/.test(cb), 'v3.10.146/148: every 10 min, at most 6 a trip, only with 12+ min left, quiet; v3.10.148 refreshes the colours on the same roads');
   {
     const cur = []; for (let k = 0; k <= 40; k++) cur.push({ lat: 41.7, lng: 44.8 + k * 0.0005 });
     const fresh = { coords: cur.slice(10).map((c) => ({ lat: c.lat + 0.00005, lng: c.lng })), speeds: [{ s: 5, e: 12, speed: 'TRAFFIC_JAM' }] };
@@ -518,7 +518,7 @@ ok(/strokeColor: "#3e6ae1", strokeOpacity: 0\.7, strokeWeight: 4/.test(src) && !
   const now = new Date(2026, 10, 3, 20, 0).getTime();
   ok(G.whenText(new Date(2026, 10, 3, 21, 5).getTime(), now) === 'დღეს 21:05' && G.whenText(new Date(2026, 10, 4, 9, 0).getTime(), now) === 'ხვალ 09:00' && G.whenText(new Date(2026, 10, 6, 9, 0).getTime(), now) === '6 ნოემბერს 09:00', 'v3.10.117: today / tomorrow / date text');
   ok(G.planState(now + 3 * 3600e3, now) === 'later' && G.planState(now + 60 * 60e3, now) === 'now' && G.planState(now - 60 * 60e3, now) === 'now' && G.planState(now - 4 * 3600e3, now) === 'gone', 'v3.10.117: used from 90 min before until 3 h after');
-  ok(/setTimeout\(checkPlannedTrip, 4000\)/.test(src) && /method: "DELETE"/.test(src) && /routeToPlace\(Math\.max\(0, Math\.round\(\(p\.departAt - Date\.now\(\)\) \/ 60000\)\)\)/.test(src), 'v3.10.117: checked on open, route with the departure forecast, then cleared');
+  ok(/setTimeout\(checkPlannedTrip, 4000\)/.test(src) && /method: "DELETE"/.test(src) && /routeToPlace\(Math\.max\(0, Math\.round\(\(p\.departAt - Date\.now\(\)\) \/ 60000\)\), "plan"\)/.test(src), 'v3.10.117: checked on open, route with the departure forecast, then cleared');
   const srv6 = fs.readFileSync(__dirname + '/../server.js', 'utf8');
   ok(/pathname === '\/api\/session\/plan'/.test(srv6) && /_plans', timeoutMs: 6000/.test(srv6) && /departAt > now \+ PLAN_AHEAD_MS/.test(srv6) && /MAX_PLANS/.test(srv6), 'v3.10.117: server keeps one plan per code in Upstash, up to 7 days ahead, capped');
   const rem = fs.readFileSync(__dirname + '/../remote.html', 'utf8');
