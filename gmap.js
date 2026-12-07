@@ -1463,15 +1463,23 @@
   function clearRoute() { S.routeLines.forEach((l) => l.setMap(null)); S.routeLines = []; S.selLines = null; S.jamLines = []; }
 
   /** v3.10.99: the driven part of the chosen route disappears (the line starts at the car, snapped onto the route).
-   *  setPath re-tessellates the whole line, so only on a new segment or every 3 s. */
+   *  setPath re-tessellates the whole line, so only on a new segment or every 3 s. v3.10.150: the same for the traffic
+   *  colour line the car is driving through (only that one, the ones ahead are not touched). */
   function trimPassed(pos, coords, i) {
     if (!S.selLines || !coords[i + 1]) return;
     const now = Date.now();
     if (i === S.trimSeg && now - (S.trimAt || 0) < 3000) return;
     S.trimSeg = i; S.trimAt = now;
-    (S.jamLines || []).forEach((j) => { if (j.e <= i && !j.gone) { j.line.setMap(null); j.gone = true; } });
     const a = coords[i], b = coords[i + 1], t = Math.max(0, Math.min(1, segT(a, b, pos)));
-    const path = [{ lat: a.lat + t * (b.lat - a.lat), lng: a.lng + t * (b.lng - a.lng) }].concat(coords.slice(i + 1));
+    const at = { lat: a.lat + t * (b.lat - a.lat), lng: a.lng + t * (b.lng - a.lng) };
+    // v3.10.150 (car photo, satellite): a jam / slow line the car is inside is cut at the car too. Before, it was hidden
+    // only once the car had passed its far end, so the driven part of a long red jam stayed on the screen behind the car.
+    (S.jamLines || []).forEach((j) => {
+      if (j.gone) return;
+      if (j.e <= i) { j.line.setMap(null); j.gone = true; }
+      else if (j.s <= i) j.line.setPath([at].concat(coords.slice(i + 1, j.e + 1)));
+    });
+    const path = [at].concat(coords.slice(i + 1));
     S.selLines.forEach((l) => l.setPath(path));
   }
   function resetRoutes() { clearRoute(); S.routes = []; stopNavigation(); const b = $("gmap-card-routes"); if (b) b.textContent = ""; const st = $("gmap-card-start"); if (st) st.hidden = true; }
@@ -1640,7 +1648,7 @@
     S.jamLines = (sel.speeds || []).map((x) => {
       const line = new Polyline({ path: sel.coords.slice(x.s, x.e + 1), map: S.map, strokeColor: x.speed === "TRAFFIC_JAM" ? "#d93025" : "#f29900", strokeOpacity: 0.9, strokeWeight: 6, zIndex: 12, clickable: false });
       S.routeLines.push(line);
-      return { line, e: x.e };
+      return { line, s: x.s, e: x.e };
     });
     S.trimSeg = -1;
     applyTraffic();

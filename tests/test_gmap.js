@@ -247,6 +247,21 @@ ok(/GOOGLE_MAPS_KEY/.test(srv) && !/PUBLIC_AUTH_PATHS[^;]*gmaps-config/.test(srv
   ok(/i === S\.trimSeg && now - \(S\.trimAt \|\| 0\) < 3000/.test(src), 'v3.10.99: setPath throttled (new segment or every 3 s)');
 }
 
+// v3.10.150 (car photo): the jam / slow colour line the car is inside is cut at the car; passed ones hidden; ones ahead untouched
+{
+  const fnSrc = src.match(/function trimPassed\([\s\S]*?\n  \}\n/)[0], segSrc = src.match(/function segT\([\s\S]*?\n  \}\n/)[0];
+  const line = () => ({ path: null, map: 1, setPath(p) { this.path = p; }, setMap(m) { this.map = m; } });
+  const S = { selLines: [line()], jamLines: [{ line: line(), s: 0, e: 2 }, { line: line(), s: 3, e: 6 }, { line: line(), s: 7, e: 9 }], trimSeg: -1 };
+  const run = new Function('S', segSrc + fnSrc + 'return trimPassed;')(S);
+  const coords = Array.from({ length: 10 }, (_, k) => ({ lat: 41.7, lng: 44.8 + k * 0.001 }));
+  run({ lat: 41.7, lng: 44.8045 }, coords, 4);
+  const [passed, inside, ahead] = S.jamLines;
+  ok(passed.gone && passed.line.map === null, 'v3.10.150: a jam line the car has passed is hidden');
+  ok(!inside.gone && inside.line.path && inside.line.path.length === 3 && Math.abs(inside.line.path[0].lng - 44.8045) < 1e-9 && inside.line.path[2] === coords[6], 'v3.10.150: the jam line the car is inside starts at the car (driven part gone)');
+  ok(ahead.line.path === null && ahead.line.map === 1, 'v3.10.150: jam lines ahead are not touched (no extra redraw)');
+  ok(Math.abs(S.selLines[0].path[0].lng - 44.8045) < 1e-9 && S.selLines[0].path.length === 6, 'v3.10.150: the blue line still starts at the car');
+}
+
 // v3.10.100: speed / limit badges do not overlap the Google route card
 ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open #gmap-card { left: 150px;') && !fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open:has(#gmap-card.show) .car-hud-stats { visibility: hidden; }'), 'v3.10.136 (was v3.10.100): the route card sits right of the speed box, the speed stays visible');
 
@@ -318,7 +333,7 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   const f = src.slice(src.indexOf('async function fetchGoogleRoutes'), src.indexOf('function fallbackNote'));
   ok(/if \(wantTraffic && !\(departInMin > 0\)\) \{\s*try \{ await permit\("routes_traffic", true\)/.test(f) && /if \(!traffic\) \{ try \{ await permit\("routes", quiet\)/.test(f), 'v3.10.145: the colours need their own quiet permit; without it the usual routes permit');
   ok(/fetchGoogleRoutes\(from, S\.place\.loc, depart, true\)/.test(src) && /fetchGoogleRoutes\(from, S\.place\.loc, 0, true\)/.test(src), 'v3.10.145/148: colours on the route and (v3.10.148) on a reroute, under the routes_traffic cap');
-  ok(/if \(j\.e <= i && !j\.gone\) \{ j\.line\.setMap\(null\)/.test(src), 'v3.10.145: a passed jam line is hidden');
+  ok(/if \(j\.gone\) return;\s*if \(j\.e <= i\) \{ j\.line\.setMap\(null\)/.test(src), 'v3.10.145: a passed jam line is hidden');
 }
 
 // ---- v3.10.146: quick reroute on a wrong way, faster route while driving ----
