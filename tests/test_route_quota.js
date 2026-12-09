@@ -234,3 +234,19 @@ ok(!/PUBLIC_AUTH_PATHS[^;]*google-(permit|usage)/.test(srv), '/api/google-permit
   ok(/n\/a \(HTTP 401\)/.test(googleLines({ error: 'HTTP 401' })[0]) && googleLines(null)[0] === 'google: reading...', 'v3.10.151: HUD says plainly when the counters cannot be read');
   ok(/fetchGoogleUsage\(\);/.test(app.slice(app.indexOf('function render()', a), app.indexOf('function render()', a) + 200)) && /Date\.now\(\) - gUsageAt < 30000/.test(app), 'v3.10.151: fetched only from the open HUD, at most every 30 s');
 }
+
+// v3.10.152: two permits close together must not let the older write land last (lost count: autocomplete 15 -> 14 live)
+(async () => {
+  let stored = { day: '2026-12-07', dayCount: 4, month: '2026-12', monthCount: 14 };
+  const delays = [0, 80, 10];   // the store write after the read, then a slow first permit write and a fast second one
+  let n = 0, inFlight = 0, maxInFlight = 0;
+  const adapter = { name: 'mock', load() { return Promise.resolve(JSON.parse(JSON.stringify(stored))); },
+    save(s) { const copy = JSON.parse(JSON.stringify(s)); const d = delays[n++] || 0; inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise((r) => setTimeout(() => { stored = copy; inFlight--; r(true); }, d)); } };
+  const q = createRouteQuota({ adapter, strict: true, dayCap: 300, monthCap: 8000, now: () => Date.UTC(2026, 11, 7, 5, 42) });
+  await q.init(); await new Promise((r) => setTimeout(r, 5));
+  q.tryConsume('start'); q.tryConsume('start'); q.tryConsume('start');
+  await new Promise((r) => setTimeout(r, 300));
+  ok(stored.monthCount === 17 && q.snapshot().month === 17 && maxInFlight === 1 && stored.dayReasons.start === 3,
+    'v3.10.152: one write at a time, the newest count is what the store keeps (store ' + stored.monthCount + ', in flight max ' + maxInFlight + ')');
+})();

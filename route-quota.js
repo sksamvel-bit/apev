@@ -144,7 +144,7 @@ function createRouteQuota(opts) {
   // has not been read, or its last write failed, every call is refused: counting in memory from 0 after a restart (every
   // deploy restarts the server) could pass the cap without anyone noticing. The page then uses OSRM / our map.
   const strict = !!o.strict && !!adapter;
-  let writeFailed = false, writing = false;
+  let writeFailed = false, writing = false, dirty = false;
 
   /** Calls spent before the store answered are added to what it holds for the same day / month. */
   function merge(stored) {
@@ -180,11 +180,17 @@ function createRouteQuota(opts) {
     if (st.month !== s.month) { st.month = s.month; st.monthCount = 0; }
   }
 
+  // v3.10.152: one write at a time. Two permits close together (typing in the search box) sent two SETs at once; when the
+  // older one reached Upstash last it overwrote the newer count (seen live: autocomplete 15 in memory, 14 in the store after
+  // the next restart). Now a save during a write only marks the state dirty (`dirty`, declared above), and the newest state is
+  // written when it ends.
   function save() {
     if (!synced) return;
     if (adapter && typeof adapter.save === 'function') {
-      const note = (ok) => { writing = false; if (ok === false) { writeFailed = true; lastError = adapter.lastError || 'write failed'; } else { writeFailed = false; lastError = ''; lastSavedAt = o.now(); } };
-      const fail = (e) => { writing = false; writeFailed = true; lastError = 'write: ' + (e && e.message); };
+      if (writing) { dirty = true; return; }
+      const next = () => { if (dirty) { dirty = false; save(); } };
+      const note = (ok) => { writing = false; if (ok === false) { writeFailed = true; lastError = adapter.lastError || 'write failed'; } else { writeFailed = false; lastError = ''; lastSavedAt = o.now(); } next(); };
+      const fail = (e) => { writing = false; writeFailed = true; lastError = 'write: ' + (e && e.message); next(); };
       try {
         writing = true;
         const p = adapter.save(Object.assign({}, st));
