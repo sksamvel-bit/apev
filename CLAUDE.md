@@ -48,12 +48,21 @@ Env vars (`.env` / Render): `PORT`, `HOST`, `ACCESS_PIN` (comma list; the first 
 
 **Tests**: plain Node scripts with no framework. Most load a browser file with `vm.runInThisContext` against small `window`/map stubs and print `PASS`/`FAIL`, setting `process.exitCode = 1` on any failure. Some tests cut part of `server.js` out and run it in `vm`, so code order inside `server.js` can matter.
 
-## Rules (from TEAM_NOTES.md and the handover guide)
+## Rules (from TEAM_NOTES.md, the handover guide and the owner's instructions)
+
+The owner's working rules (kept in sync with the Claude project memory, 2026-12-06):
+
+- **Commit and push only after the owner's OK** („დააფუშე“, „ატვირთე“, or „კი“ to a push question). Push straight to `main`, with no PR step. A push to `main` deploys live on Render. Run `git pull` before any work, so the local copy and the cloud copy never diverge.
+- **HARD RULE (2026-12-04): never exceed any Google or other paid API free tier.** The owner's card must never be charged. Every paid call goes through a server-side permit with a hard cap at or below 80 % of the free monthly tier (day cap × 31 ≤ free tier). The guard fails closed when the counter store can't be read or written (v3.10.149). A new paid API or SKU gets its own cap before it is used.
+- **Confirmed causes, not guesses.** Find and verify the real cause before a fix. If something can't be verified, say exactly what wasn't checked and why.
+- **Way of working:** short replies, result first. Propose good ideas yourself, and do the work yourself instead of handing the owner manual steps. Don't change what the owner didn't ask for (e.g. buttons, compass); when unsure, offer numbered options.
+
+Project rules:
 
 - **Version bump touches all of these at once:** `package.json` `version`, every `?v=` in `index.html`, `APP_VERSION` in `app.js`, and `CACHE_NAME` + precache list in `sw.js`. Tesla Chromium caches aggressively, and a mismatch gives stale code in the car. `npm run check` verifies package/index/app.js.
-- **File ownership:** several agents (Claude and Antigravity) work on the repo. Check the owner table in `TEAM_NOTES.md` before editing. `index.html`, `package.json` and `server.js` are shared: keep your diff minimal and record it. After finishing, add a changelog line to `TEAM_NOTES.md` (in Georgian, with the version, what changed and what was **not** verified in the car).
+- **File ownership:** since 2026-11-18 only Claude Code works on the repo (Antigravity no longer does), so the owner table in `TEAM_NOTES.md` is history. `index.html`, `package.json` and `server.js` are shared: keep your diff minimal and record it. After finishing, add a changelog line to `TEAM_NOTES.md` (in Georgian, with the version, what changed and what was **not** verified in the car).
 - **Keep the documentation current (owner's rule, 2026-10-20):** with every change also update `PROJECT_DOCS.md` when anything it describes changes (features, data sources, limits, files, API, rules) and bump its version/date line. The conversation history in `../history/` is exported automatically after every reply (Stop hook in `../.claude/settings.json` runs `../history/_export.js`); it stays outside git because it holds everything pasted into the chats.
-- Re-read files (or `git pull`) before editing. Another agent may have changed or reverted them. Make one commit per topic.
+- Re-read files (or `git pull`) before editing. Another session (local or cloud) may have changed or reverted them. Make one commit per topic.
 - Don't change `DRIVING_LOCKOUT` (`app.js`, stays false) or work around Tesla's own in-motion video block. YouTube was removed on purpose (v3.10.28). Don't add it back unless asked.
 - Never use `backdrop-filter: blur()`. It causes heavy GPU stutter on the MCU. Performance on MCU2 (fps 6–16 was measured) comes first. Don't add heavy layers or features without the owner's approval. Put new visual changes behind a URL flag first.
 - Overlay controls must stop touch propagation (`e.stopPropagation()`, `button svg { pointer-events: none }`) so taps don't pan the map.
