@@ -341,6 +341,13 @@
       opacity: 1;
       transform: translateX(-50%) translateY(0);
     }
+    .pair-form { margin: 0 16px 12px; padding: 14px; border-radius: 14px; background: rgba(255,255,255,0.06); border: 1px solid rgba(0,210,255,0.35); }
+    .pair-form[hidden] { display: none; }
+    .pair-form label { display: block; font-size: 0.95rem; margin-bottom: 8px; color: #cbd5e1; }
+    .pair-row { display: flex; gap: 8px; }
+    .pair-row input { flex: 1; min-width: 0; font-size: 1.6rem; letter-spacing: 4px; text-align: center; padding: 10px; border-radius: 10px; border: 1px solid #334155; background: #0b1220; color: #fff; }
+    .pair-row button { padding: 0 16px; border-radius: 10px; border: 0; background: #0088ff; color: #fff; font-weight: 800; font-size: 1rem; }
+    .pair-msg { margin-top: 8px; font-size: 0.9rem; color: #fbbf24; min-height: 1.2em; }
   </style>
 </head>
 <body>
@@ -351,6 +358,16 @@
     </div>
     <div id="session-code-display" class="session-badge">კოდი: #----</div>
   </div>
+
+  <!-- v3.10.154: no QR at hand: type the 6 digits the car shows (apev.onrender.com/p) -->
+  <form id="pair-form" class="pair-form" hidden>
+    <label for="pair-input">მანქანის ეკრანზე ნაჩვენები 6 ციფრი:</label>
+    <div class="pair-row">
+      <input id="pair-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" pattern="[0-9 ]*" placeholder="000 000">
+      <button type="submit">დაკავშირება</button>
+    </div>
+    <div id="pair-msg" class="pair-msg"></div>
+  </form>
 
   <div class="connection-status">
     <span id="conn-dot" class="status-dot"></span>
@@ -448,7 +465,23 @@
     } else {
       codeDisplay.textContent = `კოდი არ არის`;
       connDot.classList.add('offline');
-      connText.textContent = 'გთხოვთ დაასკანეროთ Tesla-ს ეკრანზე ნაჩვენები QR კოდი.';
+      connText.textContent = 'დაასკანერე QR კოდი ან აკრიფე მანქანაზე ნაჩვენები 6 ციფრი.';
+      // v3.10.154: the short code -> the pairing code (/api/session/pair), then the page opens as if the QR was scanned
+      const form = document.getElementById('pair-form'), inp = document.getElementById('pair-input'), msg = document.getElementById('pair-msg');
+      form.hidden = false;
+      setTimeout(() => { try { inp.focus(); } catch (_) {} }, 200);
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const short = inp.value.replace(/\D/g, '');
+        if (short.length !== 6) { msg.textContent = '6 ციფრი უნდა იყოს'; return; }
+        msg.textContent = 'მოწმდება…';
+        try {
+          const r = await fetch('/api/session/pair?short=' + short, { cache: 'no-store' });
+          const j = await r.json().catch(() => ({}));
+          if (r.ok && j.code) { location.replace('/remote.html?code=' + encodeURIComponent(j.code)); return; }
+          msg.textContent = r.status === 429 ? 'ბევრი ცდა: მოიცადე 10 წუთი' : 'კოდი არასწორია ან ვადა გაუვიდა (15 წთ). გახსენი დაწყვილება მანქანაში ხელახლა.';
+        } catch (_) { msg.textContent = 'კავშირის შეცდომა'; }
+      });
     }
 
     function showToast(msg) {

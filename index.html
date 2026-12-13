@@ -14,11 +14,40 @@
   <link rel="apple-touch-icon" href="icon-192.png">
   
   <!-- MapLibre GL CSS (Local Offline) -->
-  <link rel="stylesheet" href="maplibre-gl.css?v=3.10.153">
+  <link rel="stylesheet" href="maplibre-gl.css?v=3.10.154">
   <!-- Custom Stylesheet -->
-  <link rel="stylesheet" href="style.css?v=3.10.153">
+  <link rel="stylesheet" href="style.css?v=3.10.154">
 </head>
 <body>
+  <script>
+    // v3.10.154: MCU2 (Intel Atom, Intel HD 505 graphics) is found once by the WebGL renderer name, on the Tesla's browser only
+    // (desktop Linux Chrome UA, no Android), and remembered (localStorage tesla_nav_hw: mcu2 | mcu3 | other). On MCU2 Lite mode
+    // (gmap.js: flat map, no traffic layer, fewer pixels) starts from the first second, unless the owner has ever chosen in the
+    // settings (teslaLite already set). ?hw=detect asks again. The test WebGL context is freed at once.
+    (function () {
+      try {
+        var q = location.search, hw = localStorage.getItem("tesla_nav_hw");
+        if (!hw || /[?&]hw=detect(&|$)/.test(q)) {
+          hw = "other";
+          var ua = navigator.userAgent;
+          if (/X11; Linux x86_64/.test(ua) && !/Android/.test(ua)) {
+            var c = document.createElement("canvas"), gl = c.getContext("webgl") || c.getContext("experimental-webgl");
+            if (gl) {
+              var ext = gl.getExtension("WEBGL_debug_renderer_info");
+              var name = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "");
+              hw = /Intel/i.test(name) ? "mcu2" : /AMD|Radeon/i.test(name) ? "mcu3" : "other";
+              var lose = gl.getExtension("WEBGL_lose_context"); if (lose) lose.loseContext();
+            }
+          }
+          localStorage.setItem("tesla_nav_hw", hw);
+        }
+        if (hw === "mcu2" && localStorage.getItem("teslaLite") == null) {
+          localStorage.setItem("teslaLite", "1");
+          localStorage.setItem("teslaLiteAuto", "1");   // app.js tells the driver once; the settings switch turns it off
+        }
+      } catch (_) {}
+    })();
+  </script>
   <!-- v3.10.133 (Samvel): the Tesla logo until the Google map has its first picture (gmap.js removes body.gmap-loading) -->
   <div id="gmap-splash" aria-hidden="true">
     <svg viewBox="0 0 100 100"><path fill="#e31937" d="M4 21C26 9 74 9 96 21l-2.5 5.5C74 17 26 17 6.5 26.5z"/><path fill="#e31937" d="M27 26.5c14-2.5 32-2.5 46 0l-4.5 5c-7-1.2-11 .5-13.5 6L50 91l-5-53.5c-2.5-5.5-6.5-7.2-13.5-6z"/></svg>
@@ -65,7 +94,12 @@
           b.setAttribute("style", "min-width:220px;min-height:56px;font:800 20px sans-serif;border:0;border-radius:14px;background:#e31937;color:#fff");
           b.textContent = "↻ ხელახლა";
           b.onclick = function (e) { e.stopPropagation(); location.reload(); };
-          box.appendChild(h); box.appendChild(why); box.appendChild(b);
+          var l = document.createElement("button");   // v3.10.154: the spare light page
+          l.type = "button";
+          l.setAttribute("style", "margin-top:12px;min-width:220px;min-height:48px;font:700 17px sans-serif;border:1px solid #334155;border-radius:14px;background:#111827;color:#e2e8f0");
+          l.textContent = "🗺️ მარტივი ვერსია";
+          l.onclick = function (e) { e.stopPropagation(); location.href = "/lite"; };
+          box.appendChild(h); box.appendChild(why); box.appendChild(b); box.appendChild(l);
           document.body.appendChild(box);
         }
         msg();
@@ -517,6 +551,8 @@
         <div style="font-size: 1.15rem; font-weight: 800; color: var(--accent-cyan); letter-spacing: 2px;">
           სესიის კოდი: <span id="remote-code-text">----</span>
         </div>
+        <!-- v3.10.154: without the QR: open <host>/p on the phone and type these 6 digits (valid 15 min) -->
+        <div id="remote-short" class="remote-short" hidden>ან ტელეფონში: <b id="remote-short-host">apev.onrender.com/p</b> → <b id="remote-short-code" class="remote-short-code">--- ---</b></div>
         <div id="remote-status-pill" style="font-size: 0.95rem; background: rgba(255,255,255,0.06); padding: 6px 14px; border-radius: 20px; color: var(--text-muted);">
           🟡 ელოდება ტელეფონის დაკავშირებას...
         </div>
@@ -634,7 +670,7 @@
         </div>
       </div>
       <div class="modal-footer">
-        <span class="settings-version-tag" style="margin-right: auto; font-size: 0.8rem; color: var(--text-secondary); opacity: 0.8;">ვერსია: v3.10.153</span>
+        <span class="settings-version-tag" style="margin-right: auto; font-size: 0.8rem; color: var(--text-secondary); opacity: 0.8;">ვერსია: v3.10.154</span>
         <button id="modal-cancel-btn" class="btn-secondary">გაუქმება</button>
         <button id="modal-save-btn" class="btn-primary">შენახვა</button>
       </div>
@@ -643,25 +679,26 @@
 
   <!-- MapLibre GL JS (Local Offline - Hardware Accelerated WebGL Engine) -->
   <!-- v3.10.149 (perf audit A1): maplibre-gl.js (784 KB) is loaded by app.js ensureOurMap() only when our map is needed -->
-  <script src="map-gl.js?v=3.10.153"></script>
+  <script src="map-gl.js?v=3.10.154"></script>
   <!-- QR Code Generator -->
   <!-- Application Engines -->
-  <script src="turn-audio.js?v=3.10.153"></script>
-  <script src="speech.js?v=3.10.153"></script>
-  <script src="weather.js?v=3.10.153"></script>
-  <script src="devices-panel.js?v=3.10.153"></script>
-  <script src="battery.js?v=3.10.153"></script>
-  <script src="chargers.js?v=3.10.153"></script>
-  <script src="charger-list.js?v=3.10.153"></script>
-  <script src="search.js?v=3.10.153"></script>
-  <script src="tesla-style.js?v=3.10.153"></script>
-  <script src="traffic-signals.js?v=3.10.153"></script>
-  <script src="traffic.js?v=3.10.153"></script>
-  <script src="routing.js?v=3.10.153"></script>
-  <script src="speed-limit.js?v=3.10.153"></script>
-  <script src="speed-cameras.js?v=3.10.153"></script>
-  <script src="sim-drive.js?v=3.10.153"></script>
-  <script src="gmap.js?v=3.10.153"></script>
-  <script src="app.js?v=3.10.153"></script>
+  <script src="turn-audio.js?v=3.10.154"></script>
+  <script src="speech.js?v=3.10.154"></script>
+  <script src="weather.js?v=3.10.154"></script>
+  <script src="devices-panel.js?v=3.10.154"></script>
+  <script src="battery.js?v=3.10.154"></script>
+  <script src="chargers.js?v=3.10.154"></script>
+  <script src="charger-list.js?v=3.10.154"></script>
+  <script src="search.js?v=3.10.154"></script>
+  <script src="tesla-style.js?v=3.10.154"></script>
+  <script src="traffic-signals.js?v=3.10.154"></script>
+  <script src="traffic.js?v=3.10.154"></script>
+  <script src="routing.js?v=3.10.154"></script>
+  <script src="speed-limit.js?v=3.10.154"></script>
+  <script src="speed-cameras.js?v=3.10.154"></script>
+  <script src="sim-drive.js?v=3.10.154"></script>
+  <script src="trip-log.js?v=3.10.154"></script>
+  <script src="gmap.js?v=3.10.154"></script>
+  <script src="app.js?v=3.10.154"></script>
 </body>
 </html>

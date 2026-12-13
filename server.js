@@ -22,7 +22,7 @@ const STATIC_WHITELIST = new Set([
   'maplibre-gl.js','maplibre-gl.css','map-gl.js',
   'app.js','routing.js','traffic.js','traffic-signals.js','chargers.js','charger-list.js','search.js','tesla-style.js',
   'battery.js','weather.js','devices-panel.js','speech.js','turn-audio.js','speed-limit.js','speed-cameras.js',
-  'sim-drive.js','gmap.js','accel-timer.js',
+  'sim-drive.js','gmap.js','accel-timer.js','lite.html','trip-log.js',
   'manifest.json','icon.svg','icon-192.png','icon-512.png','sw.js'
 ]);
 
@@ -287,7 +287,7 @@ function isRateLimitedTelemetry(ip) {
 }
 
 const PUBLIC_AUTH_PATHS = new Set([
-  '/healthz', '/api/info', '/remote.html', '/manifest.json',
+  '/healthz', '/api/info', '/remote.html', '/p', '/manifest.json',
   '/icon.svg', '/icon-192.png', '/icon-512.png', '/sw.js',
   '/api/auth/pin', '/api/telemetry/error', '/api/csp-report'
 ]);
@@ -1142,6 +1142,18 @@ function savePlans() {
  * Kept in Upstash (<UPSTASH_REDIS_KEY>_camreports) because Render's disk is wiped on deploy; a local file without Upstash. A failed
  * read never becomes an empty list that a later write would save over the real one: the write is refused (503) instead.
  */
+// v3.10.154 (owner's free-tier rule, also for Upstash: free plan 500K commands a month): the camera reports and the diagnostics
+// may write to Upstash at most EXTRA_WRITES_PER_DAY times a day in all (300 × 31 = 9.3K a month, under 2 % of the free plan);
+// over it they answer 429 instead of writing (fails closed). Reads: one per store per server start.
+const EXTRA_WRITES_PER_DAY = 300;
+let extraWrites = { day: '', n: 0 };
+function extraWriteAllowed() {
+  const day = new Date().toISOString().slice(0, 10);
+  if (extraWrites.day !== day) extraWrites = { day, n: 0 };
+  if (extraWrites.n >= EXTRA_WRITES_PER_DAY) return false;
+  extraWrites.n++;
+  return true;
+}
 const CAMREP_STORE = quotaAdapter
   ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_camreports', timeoutMs: 6000 })
   : null;
@@ -1237,6 +1249,67 @@ function rememberCspReport(rep, now) {
   if (cspReports.size >= 100) return;   // a flood of new keys cannot grow memory
   cspReports.set(key, Object.assign({ n: 1, first: now, last: now }, rep));
   console.warn('[csp-report-only]', rep.directive, rep.blocked, 'on', rep.page || '?');
+}
+
+/**
+ * v3.10.154: one-tap diagnostics ("🩺 დიაგნოსტიკის გაგზავნა" in the debug HUD and in the devices panel). The car sends what the
+ * HUD shows (version, fps, GPS, Google counters, flags), its last JS errors and the last rotation test; the owner reads it in the
+ * devices panel (/api/admin/diag) instead of photographing the HUD. Plain text only, 12 KB a report, the last 20 kept (Upstash
+ * <UPSTASH_REDIS_KEY>_diag, a local file without it), 10 an hour per IP. No PIN, token or exact position goes in (the page
+ * rounds the coordinates to ~1 km before sending).
+ */
+const DIAG_STORE = quotaAdapter
+  ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_diag', timeoutMs: 6000 })
+  : null;
+const DIAG_FILE = path.join(process.env.DATA_DIR || PUBLIC_DIR, 'diag-reports.json');
+const DIAG_KEEP = 20, DIAG_MAX_TEXT = 12000, DIAG_PER_HOUR = 10;
+let diagReports = null, diagLoading = null;
+const diagHits = new Map();
+function loadDiag() {
+  if (diagReports) return Promise.resolve(diagReports);
+  if (!diagLoading) {
+    diagLoading = (async () => {
+      let v = null;
+      if (DIAG_STORE) v = await DIAG_STORE.load();
+      else { try { v = JSON.parse(fs.readFileSync(DIAG_FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+      diagReports = { seq: Number(v && v.seq) || 0, list: v && Array.isArray(v.list) ? v.list : [] };
+      return diagReports;
+    })().finally(() => { diagLoading = null; });
+  }
+  return diagLoading;
+}
+function saveDiag() {
+  if (DIAG_STORE) return DIAG_STORE.save(diagReports).catch(() => false);
+  try { fs.writeFileSync(DIAG_FILE, JSON.stringify(diagReports)); } catch (_) { return Promise.resolve(false); }
+  return Promise.resolve(true);
+}
+/** Keeps printable text only (tabs/newlines allowed), cut to the limit. */
+function cleanDiagText(t) {
+  return String(t == null ? '' : t).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ').slice(0, DIAG_MAX_TEXT);
+}
+
+/** v3.10.154: 6-digit short codes for pairing the phone without the QR (in memory: a restart only means opening the window again). */
+const PAIR_TTL_MS = 15 * 60 * 1000, PAIR_MAX = 500;
+const pairCodes = new Map();   // short -> { code, exp }
+function issuePairCode(code, now) {
+  for (const [k, v] of pairCodes) if (v.exp < now) pairCodes.delete(k);
+  for (const [k, v] of pairCodes) if (v.code === code) { v.exp = now + PAIR_TTL_MS; return { short: k, expiresAt: v.exp }; }
+  if (pairCodes.size >= PAIR_MAX) return null;
+  let short;
+  do { short = String(crypto.randomInt(0, 1000000)).padStart(6, '0'); } while (pairCodes.has(short));
+  pairCodes.set(short, { code, exp: now + PAIR_TTL_MS });
+  return { short, expiresAt: now + PAIR_TTL_MS };
+}
+const pairTries = new Map();
+let pairTriesAll = { win: 0, n: 0 };
+function pairTriesLimited(ip) {
+  const now = Date.now(), win = Math.floor(now / 600000);
+  if (pairTriesAll.win !== win) pairTriesAll = { win, n: 0 };
+  if (++pairTriesAll.n > 300) return true;
+  if (pairTries.size > 5000) pairTries.clear();
+  const r = pairTries.get(ip);
+  if (!r || r.win !== win) { pairTries.set(ip, { win, n: 1 }); return false; }
+  return ++r.n > 10;
 }
 
 const PIN_LOGIN_HTML = `<!DOCTYPE html>
@@ -1336,7 +1409,7 @@ const server = http.createServer((req, res) => {
   res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(), payment=()');
   if (req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=15552000');
   // v3.10.153: the full policy in report-only mode, on the HTML pages only (it blocks nothing; see CSP_REPORT_ONLY)
-  if (pathname === '/' || pathname === '/index.html' || pathname === '/remote.html') res.setHeader('Content-Security-Policy-Report-Only', CSP_REPORT_ONLY);
+  if (pathname === '/' || pathname === '/index.html' || pathname === '/remote.html' || pathname === '/p' || pathname === '/lite' || pathname === '/lite.html') res.setHeader('Content-Security-Policy-Report-Only', CSP_REPORT_ONLY);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -1492,6 +1565,13 @@ const server = http.createServer((req, res) => {
     const me = RAW_PINS.length ? currentDevice(req) : null;
     if (!me || me.kind !== 'master') return send(403, { error: 'master-only' });
     // v3.10.153: CSP report-only counts and the "📷 კამერა აქ" reports (confirm / delete)
+    if (pathname === '/api/admin/diag') {   // v3.10.154: GET the reports, POST {clear:true} empties the list
+      if (req.method === 'GET') return loadDiag().then(() => send(200, { list: diagReports.list.slice().reverse() }), () => send(503, { error: 'store-unavailable' }));
+      if (req.method !== 'POST') return send(405, { error: 'method' });
+      try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+      if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
+      return loadDiag().then(() => { diagReports.list = []; return saveDiag(); }).then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, { list: [] }), () => send(503, { error: 'store-unavailable' }));
+    }
     if (pathname === '/api/admin/csp' && req.method === 'GET') {
       return send(200, { total: cspReportsTotal, list: Array.from(cspReports.values()).sort((a, b) => b.n - a.n).slice(0, 30) });
     }
@@ -1517,6 +1597,7 @@ const server = http.createServer((req, res) => {
         loadCamReports().then(() => {
           const i = camReports.list.findIndex((r) => r.id === Number(p.id));
           if (i < 0) return send(404, { error: 'unknown' });
+          if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
           if (p.action === 'ok') { camReports.list[i].ok = true; camReports.list[i].okAt = Date.now(); }
           else if (p.action === 'del') camReports.list.splice(i, 1);
           else return send(400, { error: 'action' });
@@ -1827,6 +1908,7 @@ const server = http.createServer((req, res) => {
       loadCamReports().then(() => {
         const now = Date.now();
         if (camReports.list.length >= CAMREP_MAX && !camReports.list.some((r) => SpeedCameras.distanceM(r.lat, r.lon, c.lat, c.lon) <= CAMREP_SAME_M)) return send(429, { error: 'full' });
+        if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
         const me = RAW_PINS.length ? currentDevice(req) : null;
         const { report, merged } = addCamReport(c, me ? me.kind : 'master', now);
         if (camReportHits.size > 2000) camReportHits.clear();
@@ -1837,6 +1919,58 @@ const server = http.createServer((req, res) => {
           send(503, { error: 'store-unavailable' });
         });
       }, () => send(503, { error: 'store-unavailable' }));
+    });
+    return;
+  }
+
+  // API Endpoint: POST /api/diag {text} - the car's one-tap diagnostics (v3.10.154). Behind the PIN gate; read in the devices panel.
+  if (pathname === '/api/diag') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    const ip = clientIp(req), hour = Math.floor(Date.now() / 3600000);
+    const h = diagHits.get(ip);
+    if (h && h.hour === hour && h.n >= DIAG_PER_HOUR) return send(429, { error: 'too-many' });
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > DIAG_MAX_TEXT * 2 + 512) req.destroy(); });
+    req.on('end', () => {
+      let p = null;
+      try { p = JSON.parse(body || '{}'); } catch (_) {}
+      const text = cleanDiagText(p && p.text);
+      if (!text.trim()) return send(400, { error: 'empty' });
+      if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
+      loadDiag().then(() => {
+        const me = RAW_PINS.length ? currentDevice(req) : null;
+        const ua = String(req.headers['user-agent'] || '');
+        const rep = { id: ++diagReports.seq, t: Date.now(), device: AuthStore.deviceLabel(ua) + (me && me.kind === 'guest' ? ' (სტუმარი)' : ''), version: String((p && p.version) || '').slice(0, 20), text };
+        diagReports.list.push(rep);
+        while (diagReports.list.length > DIAG_KEEP) diagReports.list.shift();
+        if (diagHits.size > 2000) diagHits.clear();
+        diagHits.set(ip, { hour, n: (h && h.hour === hour ? h.n : 0) + 1 });
+        return saveDiag().then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, { ok: true, id: rep.id }));
+      }, () => send(503, { error: 'store-unavailable' }));
+    });
+    return;
+  }
+
+  // API Endpoint: POST /api/pair-code {code} (v3.10.154) - the car's pairing window asks a 6-digit short code for its pairing code.
+  // Behind the PIN gate (only a signed-in car can make one). The same code gets the same short code while it is valid.
+  if (pathname === '/api/pair-code') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 256) req.destroy(); });
+    req.on('end', () => {
+      let p = null;
+      try { p = JSON.parse(body || '{}'); } catch (_) {}
+      const code = String((p && p.code) || '').toUpperCase().trim();
+      if (!CODE_RE.test(code)) return send(400, { error: 'bad-code' });
+      const r = issuePairCode(code, Date.now());
+      if (!r) return send(503, { error: 'full' });
+      send(200, r);
     });
     return;
   }
@@ -1943,6 +2077,18 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // API Endpoint: GET /api/session/pair?short=NNNNNN (v3.10.154, public like the other session paths) - the phone typed the 6 digits
+  // the car shows (apev.onrender.com/p) instead of scanning the QR: answers the pairing code. 10 tries per 10 min per IP, 300 in all,
+  // so guessing one of the few live 6-digit codes (15 min each) is out of reach.
+  if (pathname === '/api/session/pair') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (pairTriesLimited(clientIp(req))) return send(429, { error: 'rate' });
+    const short = String(urlObj.searchParams.get('short') || '').replace(/\D/g, '');
+    const hit = /^\d{6}$/.test(short) ? pairCodes.get(short) : null;
+    if (!hit || hit.exp < Date.now()) return send(404, { error: 'unknown' });
+    return send(200, { code: hit.code });
+  }
+
   // API Endpoint: /api/session/status (Check if a car screen is listening)
   if (pathname === '/api/session/status') {
     const code = (urlObj.searchParams.get('code') || '').toUpperCase().trim();
@@ -2012,6 +2158,8 @@ const server = http.createServer((req, res) => {
   // Static File Serving (with Native Gzip Compression & HTTP Caching)
   let reqPath = pathname;
   if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
+  if (reqPath === '/p') reqPath = '/remote.html';      // v3.10.154: the short address the pairing window shows for the 6-digit code
+  if (reqPath === '/lite') reqPath = '/lite.html';     // v3.10.154: the spare light page
 
   // AUDIT FIX: whitelist by bare file name or audio pack file; any directory traversal is rejected
   const name = reqPath.slice(1);

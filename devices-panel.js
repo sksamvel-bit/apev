@@ -34,7 +34,8 @@
     duplicate: "ეს PIN სხვა სტუმარს უკვე აქვს",
     "too-many": "მაქსიმუმ 10 სტუმარი",
     "current-device": "ამ მოწყობილობას აქედან ვერ გამოიყვან",
-    "store-unavailable": "საცავი დროებით მიუწვდომელია, სცადე მოგვიანებით"
+    "store-unavailable": "საცავი დროებით მიუწვდომელია, სცადე მოგვიანებით",
+    "daily-cap": "დღის ლიმიტი ამოიწურა (უფასო Upstash-ის დასაცავად), სცადე ხვალ"
   };
   function errorText(code, status) { return ERRORS[code] || "ვერ შესრულდა (" + (code || status) + ")"; }
 
@@ -82,6 +83,23 @@
     return ((data && data.list) || []).map((r) => ({ title: r.directive + " · " + r.blocked + " ×" + r.n, sub: [r.page, "ბოლოს: " + ago(r.last, now)].filter(Boolean).join(" · ") }));
   }
 
+  /** v3.10.154: trip log rows, newest first: [{ title, sub }]. */
+  function tripRows(list) {
+    const two = (n) => String(n).padStart(2, "0");
+    return (list || []).map((t) => {
+      const d = new Date(t.start);
+      return {
+        title: "🧾 " + two(d.getDate()) + "." + two(d.getMonth() + 1) + " " + two(d.getHours()) + ":" + two(d.getMinutes()) + " · " + t.km.toFixed(1) + " კმ · " + t.min + " წთ",
+        sub: "მოძრაობაში " + t.movingMin + " წთ · საშ. " + t.avgKmh + " კმ/სთ · მაქს. " + t.maxKmh + " კმ/სთ"
+      };
+    });
+  }
+
+  /** v3.10.154: diagnostics rows: [{ id, title, text }] (newest first, as the server sends them). */
+  function diagRows(data, now) {
+    return ((data && data.list) || []).map((r) => ({ id: r.id, title: "🩺 #" + r.id + " · " + (r.device || "?") + (r.version ? " · v" + r.version : "") + " · " + ago(r.t, now), text: r.text || "" }));
+  }
+
   // ------------------------------------------------------------------ browser part
   function init() {
     if (typeof document === "undefined") return;
@@ -89,7 +107,7 @@
     if (!box || !btn) return;
     const win = box.closest ? box.closest(".settings-modal-window") : null;
     let busy = false, editing = null, shownPin = null, data = null;
-    let view = "devices", cams = null, csp = null;   // v3.10.153: the panel shows one view at a time (the window keeps its size)
+    let view = "devices", cams = null, csp = null, diag = null, diagOpen = null;   // v3.10.153: the panel shows one view at a time (the window keeps its size)
 
     const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
     const button = (cls, text, fn, confirmText) => {
@@ -126,7 +144,7 @@
     function renderExtra() {
       const back = button("", "← მოწყობილობები", () => { view = "devices"; render(); });
       const head = el("div", "devices-viewhead");
-      head.appendChild(el("h3", "devices-title", view === "cams" ? "📷 მონიშნული კამერები" : "🛡️ CSP (მხოლოდ შეტყობინება)"));
+      head.appendChild(el("h3", "devices-title", { cams: "📷 მონიშნული კამერები", csp: "🛡️ CSP (მხოლოდ შეტყობინება)", diag: "🩺 დიაგნოსტიკა", trips: "🧾 მგზავრობები (მხოლოდ ამ მანქანაში)" }[view] || ""));
       head.appendChild(back);
       box.appendChild(head);
       const list = el("div", "devices-list");
@@ -152,6 +170,39 @@
           list.appendChild(row);
         }
         box.appendChild(el("div", "devices-note", "დადასტურებული კამერა გაფრთხილებებს ემატება (OSM-ის კამერებთან ერთად)"));
+      } else if (view === "trips") {
+        // v3.10.154: the trip log lives in this browser only (trip-log.js); nothing comes from the server
+        const log = window.tripLog, r = tripRows(log ? log.list() : []);
+        if (!r.length) list.appendChild(el("div", "devices-meta", "ჯერ არაფერია: მგზავრობა ჩაიწერება 300 მ-ზე მეტზე, 5 წთ გაჩერების მერე"));
+        for (const it of r) {
+          const row = el("div", "devices-row");
+          const info = el("div", "devices-info");
+          info.appendChild(el("div", "devices-name", it.title));
+          info.appendChild(el("div", "devices-meta", it.sub));
+          row.appendChild(info);
+          list.appendChild(row);
+        }
+        if (log && r.length) box.appendChild(button("danger wide", "🗑 ჟურნალის გასუფთავება", () => { log.clear(); render(); }, "წავშალო ყველა?"));
+      } else if (view === "diag") {
+        // v3.10.154: one-tap diagnostics from the car (what the debug HUD shows + errors + the last tests)
+        const acts = el("div", "devices-acts devices-extra");
+        acts.appendChild(button("primary", "📤 ამ მოწყობილობიდან გაგზავნა", async () => {
+          if (typeof window.sendDiagnostics !== "function") return;
+          if (await window.sendDiagnostics()) { diag = await getJson("/api/admin/diag"); diagOpen = diag && diag.list[0] ? diag.list[0].id : null; render(); }
+        }));
+        if (diag && diag.list.length) acts.appendChild(button("danger", "🗑 გასუფთავება", () => diagClear(), "წავშალო ყველა?"));
+        box.insertBefore(acts, list);
+        if (!diag) list.appendChild(el("div", "devices-meta", "იტვირთება…"));
+        else if (!diag.list.length) list.appendChild(el("div", "devices-meta", "ჯერ არაფერია გაგზავნილი"));
+        for (const it of diagRows(diag)) {
+          const row = el("div", "devices-row");
+          const info = el("div", "devices-info");
+          info.appendChild(el("div", "devices-name", it.title));
+          if (diagOpen === it.id) info.appendChild(el("pre", "devices-pre", it.text));
+          row.appendChild(info);
+          row.appendChild(button("", diagOpen === it.id ? "▲" : "▼", () => { diagOpen = diagOpen === it.id ? null : it.id; render(); }));
+          list.appendChild(row);
+        }
       } else {
         const r = cspRows(csp);
         if (!csp) list.appendChild(el("div", "devices-meta", "იტვირთება…"));
@@ -219,6 +270,8 @@
       const pend = cams && cams.pending ? " (" + cams.pending + " ახალი)" : "";
       extra.appendChild(button(cams && cams.pending ? "primary" : "", "📷 კამერები" + pend, () => { view = "cams"; render(); }));
       extra.appendChild(button("", "🛡️ CSP" + (csp && csp.total ? " (" + csp.total + ")" : ""), () => { view = "csp"; render(); }));
+      extra.appendChild(button("", "🧾 მგზავრობები", () => { view = "trips"; render(); }));
+      extra.appendChild(button("", "🩺 დიაგნოსტიკა" + (diag && diag.list.length ? " (" + diag.list.length + ")" : ""), () => { view = "diag"; render(); }));
       box.appendChild(extra);
       box.appendChild(button("danger wide", "🚪 ყველა სხვა მოწყობილობის გამოყვანა", () => act("/api/admin/revoke-others", {}), "დარწმუნებული? სტუმრებიც გამოვლენ"));
       box.appendChild(el("div", "devices-note", "მოხსნა: სტუმარი გამოდის, PIN რჩება · 🔑: ახალი PIN · მთავარი PIN: მხოლოდ Render-ში"));
@@ -239,10 +292,18 @@
 
     /** v3.10.153: the two extra lists, after the devices (their failure leaves the devices view as it is). */
     async function loadExtra() {
-      const get = (u) => fetch(u, { cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => null);
-      const [c, p] = await Promise.all([get("/api/admin/cameras"), get("/api/admin/csp")]);
-      cams = c; csp = p;
+      const [c, p, d] = await Promise.all([getJson("/api/admin/cameras"), getJson("/api/admin/csp"), getJson("/api/admin/diag")]);
+      cams = c; csp = p; diag = d;
       if (data) render();
+    }
+
+    function getJson(u) { return fetch(u, { cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => null); }
+
+    async function diagClear() {
+      try {
+        const res = await fetch("/api/admin/diag", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clear: true }) });
+        if (res.ok) { diag = await res.json(); render(); }
+      } catch (_) {}
     }
 
     async function camAct(id, action) {
@@ -286,5 +347,5 @@
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
   }
 
-  return { ago, rows, icon, errorText, camRows, cspRows };
+  return { ago, rows, icon, errorText, camRows, cspRows, diagRows, tripRows };
 });

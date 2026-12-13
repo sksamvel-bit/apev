@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="ka">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>apev · მარტივი ნავიგაცია</title>
+  <meta name="theme-color" content="#0d1117">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <!--
+    v3.10.154: the spare page (/lite). For when the main app does not start (a slow or broken MCU2 browser, a failed update):
+    one file, no MapLibre, no Google, no 3D, no service worker. North-up OSM picture tiles, the car from the GPS, search
+    (/api/search, the same PIN cookie), an OSRM route with the turn list and the next turn on top. Free services only, the same
+    ones the main app already uses (tile.openstreetmap.org, router.project-osrm.org / routing.openstreetmap.de).
+  -->
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #0d1117; color: #e2e8f0; font: 16px/1.35 system-ui, sans-serif; overflow: hidden; }
+    #map { position: absolute; inset: 0; overflow: hidden; background: #1b2230; touch-action: none; }
+    #tiles img { position: absolute; width: 256px; height: 256px; user-select: none; -webkit-user-drag: none; }
+    body.night #tiles { filter: invert(1) hue-rotate(180deg) brightness(0.85); }
+    #route { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+    #car { position: absolute; width: 34px; height: 34px; margin: -17px 0 0 -17px; pointer-events: none; }
+    #car svg { width: 100%; height: 100%; }
+    .bar { position: absolute; left: 8px; right: 8px; top: 8px; display: flex; gap: 6px; z-index: 5; }
+    .bar input { flex: 1; min-width: 0; height: 48px; padding: 0 12px; font-size: 17px; border-radius: 12px; border: 1px solid #334155; background: #0b1220; color: #fff; }
+    button { min-height: 48px; min-width: 48px; padding: 0 12px; border-radius: 12px; border: 1px solid #334155; background: #111827; color: #fff; font-size: 17px; font-weight: 700; }
+    button.go { background: #0088ff; border-color: #0088ff; }
+    #results { position: absolute; left: 8px; right: 8px; top: 62px; z-index: 6; max-height: 330px; overflow-y: auto; background: #0b1220; border-radius: 12px; border: 1px solid #334155; }
+    #results[hidden], #turn[hidden], #steps[hidden] { display: none; }
+    #results div { padding: 10px 12px; border-bottom: 1px solid #1f2937; font-size: 16px; }
+    #results small { display: block; color: #94a3b8; font-size: 13px; }
+    #turn { position: absolute; left: 8px; top: 62px; z-index: 4; max-width: 420px; padding: 10px 14px; border-radius: 12px; background: #0f5132; color: #fff; font-size: 20px; font-weight: 800; }
+    #turn small { display: block; font-size: 15px; font-weight: 600; color: #d1fae5; }
+    #side { position: absolute; right: 8px; bottom: 44px; z-index: 4; display: flex; flex-direction: column; gap: 6px; }
+    #speed { position: absolute; left: 8px; bottom: 44px; z-index: 4; min-width: 78px; padding: 6px 10px; border-radius: 12px; background: #0b1220; border: 1px solid #334155; text-align: center; }
+    #speed b { display: block; font-size: 30px; line-height: 1; }
+    #speed span { font-size: 12px; color: #94a3b8; }
+    #steps { position: absolute; left: 96px; right: 70px; bottom: 44px; z-index: 4; max-height: 190px; overflow-y: auto; background: rgba(11, 18, 32, 0.96); border: 1px solid #334155; border-radius: 12px; font-size: 15px; }
+    #steps div { padding: 6px 10px; border-bottom: 1px solid #1f2937; }
+    #msg { position: absolute; left: 50%; top: 45%; transform: translate(-50%, -50%); z-index: 9; max-width: 520px; padding: 16px 18px; border-radius: 14px; background: #111827; border: 1px solid #334155; text-align: center; }
+    #msg[hidden] { display: none; }
+    #msg a { color: #38bdf8; }
+    #attr { position: absolute; right: 4px; bottom: 2px; z-index: 3; font-size: 11px; color: #94a3b8; background: rgba(0, 0, 0, 0.5); padding: 1px 4px; border-radius: 4px; }
+    button svg { pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="map"><div id="tiles"></div><svg id="route"><path id="route-path" fill="none" stroke="#00a2ff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/></svg><div id="car"><svg viewBox="0 0 24 24"><path d="M12 2l7 19-7-4-7 4z" fill="#3b82f6" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg></div></div>
+  <form class="bar" id="search-form">
+    <input id="q" type="search" placeholder="სად მიდიხარ?" autocomplete="off" enterkeyhint="search">
+    <button type="submit" class="go">ძებნა</button>
+    <button type="button" id="b-clear" title="მარშრუტის გაუქმება" hidden>✕</button>
+    <button type="button" id="b-full" title="მთავარი აპი" onclick="location.href='/'">↩ აპი</button>
+  </form>
+  <div id="results" hidden></div>
+  <div id="turn" hidden></div>
+  <div id="speed"><b id="spd">0</b><span>კმ / სთ</span></div>
+  <div id="steps" hidden></div>
+  <div id="side">
+    <button type="button" id="b-in">+</button>
+    <button type="button" id="b-out">−</button>
+    <button type="button" id="b-follow" title="მანქანაზე დაბრუნება">◎</button>
+    <button type="button" id="b-night" title="დღე / ღამე">◐</button>
+  </div>
+  <div id="msg" hidden></div>
+  <div id="attr">© OpenStreetMap</div>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var TILE = 256, Z_MIN = 6, Z_MAX = 18;
+  var st = { z: 16, center: { lat: 41.7151, lng: 44.8271 }, follow: true, car: null, heading: 0, route: null, steps: [], dest: null };
+  try { var saved = JSON.parse(localStorage.getItem("lite_view") || "null"); if (saved && saved.lat) { st.center = { lat: saved.lat, lng: saved.lng }; st.z = saved.z || 16; } } catch (_) {}
+  if (localStorage.getItem("lite_night") === "1") document.body.classList.add("night");
+
+  // ---- Web Mercator ----
+  function project(lat, lng, z) {
+    var s = TILE * Math.pow(2, z), sin = Math.sin(lat * Math.PI / 180);
+    return { x: (lng + 180) / 360 * s, y: (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * s };
+  }
+  function unproject(x, y, z) {
+    var s = TILE * Math.pow(2, z), n = Math.PI - 2 * Math.PI * y / s;
+    return { lat: 180 / Math.PI * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))), lng: x / s * 360 - 180 };
+  }
+  function hav(a, b) {
+    var r = Math.PI / 180, dLat = (b.lat - a.lat) * r, dLon = (b.lng - a.lng) * r;
+    var h = Math.pow(Math.sin(dLat / 2), 2) + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.pow(Math.sin(dLon / 2), 2);
+    return 6371000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  }
+
+  // ---- drawing: tiles are reused by key, the route is one SVG path, the car one div ----
+  var tileEls = {}, mapEl = $("map"), tilesEl = $("tiles"), raf = 0;
+  function draw() { if (!raf) raf = requestAnimationFrame(function () { raf = 0; render(); }); }
+  function render() {
+    var W = mapEl.clientWidth, H = mapEl.clientHeight, z = st.z;
+    var c = project(st.center.lat, st.center.lng, z), ox = c.x - W / 2, oy = c.y - H / 2;
+    var n = Math.pow(2, z), x0 = Math.floor(ox / TILE), y0 = Math.floor(oy / TILE), x1 = Math.floor((ox + W) / TILE), y1 = Math.floor((oy + H) / TILE);
+    var keep = {};
+    for (var ty = y0; ty <= y1; ty++) {
+      if (ty < 0 || ty >= n) continue;
+      for (var tx = x0; tx <= x1; tx++) {
+        var wx = ((tx % n) + n) % n, key = z + "/" + wx + "/" + ty, img = tileEls[key];
+        if (!img) {
+          img = document.createElement("img");
+          img.alt = ""; img.draggable = false;
+          img.onerror = function () { this.style.visibility = "hidden"; };   // no broken-image frames without a connection
+          img.src = "https://tile.openstreetmap.org/" + key + ".png";
+          tilesEl.appendChild(img);
+          tileEls[key] = img;
+        }
+        img.style.left = Math.round(tx * TILE - ox) + "px";
+        img.style.top = Math.round(ty * TILE - oy) + "px";
+        keep[key] = 1;
+      }
+    }
+    for (var k in tileEls) if (!keep[k]) { tilesEl.removeChild(tileEls[k]); delete tileEls[k]; }
+    var path = "";
+    if (st.route) {
+      for (var i = 0; i < st.route.length; i++) {
+        var p = project(st.route[i][1], st.route[i][0], z);
+        path += (i ? "L" : "M") + Math.round(p.x - ox) + " " + Math.round(p.y - oy);
+      }
+    }
+    $("route-path").setAttribute("d", path);
+    var car = $("car");
+    if (st.car) {
+      var cp = project(st.car.lat, st.car.lng, z);
+      car.style.display = "block";
+      car.style.left = Math.round(cp.x - ox) + "px";
+      car.style.top = Math.round(cp.y - oy) + "px";
+      car.style.transform = "rotate(" + Math.round(st.heading) + "deg)";
+    } else car.style.display = "none";
+  }
+  window.addEventListener("resize", draw);
+
+  // ---- pan with a finger / mouse (stops following the car), zoom buttons ----
+  var drag = null;
+  mapEl.addEventListener("pointerdown", function (e) { drag = { x: e.clientX, y: e.clientY, c: project(st.center.lat, st.center.lng, st.z) }; try { mapEl.setPointerCapture(e.pointerId); } catch (_) {} });
+  mapEl.addEventListener("pointermove", function (e) {
+    if (!drag) return;
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) < 4) return;
+    st.follow = false;
+    st.center = unproject(drag.c.x - dx, drag.c.y - dy, st.z);
+    draw();
+  });
+  mapEl.addEventListener("pointerup", function () { drag = null; saveView(); });
+  function zoom(d) { st.z = Math.max(Z_MIN, Math.min(Z_MAX, st.z + d)); draw(); saveView(); }
+  function stop(fn) { return function (e) { e.stopPropagation(); fn(); }; }
+  $("b-in").addEventListener("click", stop(function () { zoom(1); }));
+  $("b-out").addEventListener("click", stop(function () { zoom(-1); }));
+  $("b-follow").addEventListener("click", stop(function () { st.follow = true; if (st.car) st.center = st.car; draw(); }));
+  $("b-night").addEventListener("click", stop(function () { var on = document.body.classList.toggle("night"); localStorage.setItem("lite_night", on ? "1" : "0"); }));
+  function saveView() { try { localStorage.setItem("lite_view", JSON.stringify({ lat: st.center.lat, lng: st.center.lng, z: st.z })); } catch (_) {} }
+
+  // ---- GPS ----
+  var lastFix = null;
+  if (navigator.geolocation) {
+    navigator.geolocation.watchPosition(function (pos) {
+      var c = pos.coords, p = { lat: c.latitude, lng: c.longitude }, t = pos.timestamp || Date.now();
+      var kmh = typeof c.speed === "number" && isFinite(c.speed) ? c.speed * 3.6 : (lastFix ? hav(lastFix, p) / Math.max(0.5, (t - lastFix.t) / 1000) * 3.6 : 0);
+      if (typeof c.heading === "number" && isFinite(c.heading) && kmh > 3) st.heading = c.heading;
+      else if (lastFix && hav(lastFix, p) > 4) st.heading = Math.atan2((p.lng - lastFix.lng) * Math.cos(p.lat * Math.PI / 180), p.lat - lastFix.lat) * 180 / Math.PI;
+      lastFix = { lat: p.lat, lng: p.lng, t: t };
+      st.car = p;
+      $("spd").textContent = Math.round(kmh);
+      if (st.follow) st.center = p;
+      updateTurn();
+      draw();
+    }, function () { }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 });
+  }
+
+  // ---- search (/api/search, the same PIN cookie as the app) ----
+  function msg(html) { var m = $("msg"); if (!html) { m.hidden = true; return; } m.innerHTML = html; m.hidden = false; }
+  $("search-form").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var q = $("q").value.trim();
+    if (q.length < 2) return;
+    var bias = st.car || st.center;
+    fetch("/api/search?q=" + encodeURIComponent(q) + "&lat=" + bias.lat.toFixed(4) + "&lon=" + bias.lng.toFixed(4), { credentials: "same-origin" })
+      .then(function (r) {
+        if (r.status === 401) { msg('შესვლა საჭიროა: <a href="/">გახსენი მთავარი გვერდი</a>, შეიყვანე PIN და დაბრუნდი /lite-ზე.'); return null; }
+        return r.json();
+      })
+      .then(function (rows) { if (rows) showResults(rows); })
+      .catch(function () { msg("ძებნა ვერ მოხერხდა: კავშირი არ არის. <br><button onclick=\"this.parentNode.hidden=true\">კარგი</button>"); });
+  });
+  function showResults(rows) {
+    var box = $("results");
+    box.textContent = "";
+    if (!rows.length) { box.textContent = "ვერაფერი მოიძებნა"; box.hidden = false; setTimeout(function () { box.hidden = true; }, 2500); return; }
+    rows.slice(0, 8).forEach(function (r) {
+      var lat = parseFloat(r.lat), lng = parseFloat(r.lon != null ? r.lon : r.lng);
+      if (!isFinite(lat) || !isFinite(lng)) return;
+      var d = document.createElement("div"), name = String(r.name || r.display_name || "ადგილი").split(",")[0];
+      d.textContent = name;
+      var sm = document.createElement("small"); sm.textContent = String(r.display_name || r.fullName || "").slice(0, 110); d.appendChild(sm);
+      d.addEventListener("click", function (e) { e.stopPropagation(); box.hidden = true; route({ lat: lat, lng: lng, name: name }); });
+      box.appendChild(d);
+    });
+    box.hidden = false;
+  }
+
+  // ---- route (OSRM, two public servers in turn) ----
+  var OSRM = ["https://router.project-osrm.org/route/v1/driving/", "https://routing.openstreetmap.de/routed-car/route/v1/driving/"];
+  function route(dest) {
+    var from = st.car || st.center;
+    st.dest = dest;
+    var q = from.lng + "," + from.lat + ";" + dest.lng + "," + dest.lat + "?overview=full&geometries=geojson&steps=true";
+    var i = 0;
+    (function next() {
+      if (i >= OSRM.length) { msg("მარშრუტი ვერ მოიძებნა (OSRM მიუწვდომელია). <br><button onclick=\"this.parentNode.hidden=true\">კარგი</button>"); return; }
+      fetch(OSRM[i++] + q).then(function (r) { return r.json(); }).then(function (j) {
+        if (!j || !j.routes || !j.routes.length) return next();
+        var rt = j.routes[0];
+        st.route = rt.geometry.coordinates;
+        st.steps = [];
+        rt.legs.forEach(function (leg) { leg.steps.forEach(function (s) { st.steps.push({ text: stepText(s), loc: { lat: s.maneuver.location[1], lng: s.maneuver.location[0] }, dist: s.distance }); }); });
+        $("b-clear").hidden = false;
+        showSteps(rt);
+        st.follow = true;
+        updateTurn();
+        draw();
+      }).catch(next);
+    })();
+  }
+  var MOD = { left: "მარცხნივ", right: "მარჯვნივ", "slight left": "ოდნავ მარცხნივ", "slight right": "ოდნავ მარჯვნივ", "sharp left": "მკვეთრად მარცხნივ", "sharp right": "მკვეთრად მარჯვნივ", uturn: "მობრუნება", straight: "პირდაპირ" };
+  function stepText(s) {
+    var m = s.maneuver || {}, mod = MOD[m.modifier] || "", road = s.name ? " · " + s.name : "";
+    if (m.type === "depart") return "დაძვრა" + road;
+    if (m.type === "arrive") return "🏁 ჩასვლა";
+    if (m.type === "roundabout" || m.type === "rotary") return "წრეზე " + (m.exit ? m.exit + "-ე გასასვლელი" : "") + road;
+    if (m.type === "merge") return "შეერთება " + mod + road;
+    if (m.type === "fork" || m.type === "off ramp" || m.type === "on ramp") return "გზაგაყოფა: " + (mod || "პირდაპირ") + road;
+    if (mod === "პირდაპირ" || m.type === "continue" || m.type === "new name") return "პირდაპირ" + road;
+    return (mod ? mod : "მოხვევა") + road;
+  }
+  function fmtDist(m) { return m >= 1000 ? (m / 1000).toFixed(1) + " კმ" : (Math.round(m / 10) * 10) + " მ"; }
+  function showSteps(rt) {
+    var box = $("steps");
+    box.textContent = "";
+    var head = document.createElement("div");
+    head.style.fontWeight = "800";
+    head.textContent = (st.dest ? st.dest.name + " · " : "") + fmtDist(rt.distance) + " · " + Math.round(rt.duration / 60) + " წთ";
+    box.appendChild(head);
+    st.steps.forEach(function (s) { var d = document.createElement("div"); d.textContent = s.text + (s.dist > 0 ? " — " + fmtDist(s.dist) : ""); box.appendChild(d); });
+    box.hidden = false;
+  }
+  /** The next maneuver ahead: the nearest step point that is still in front (the first one more than 25 m away after the closest). */
+  function updateTurn() {
+    var t = $("turn");
+    if (!st.route || !st.car || !st.steps.length) { t.hidden = true; return; }
+    var best = 0, bd = Infinity;
+    for (var i = 0; i < st.steps.length; i++) { var d = hav(st.car, st.steps[i].loc); if (d < bd) { bd = d; best = i; } }
+    var idx = bd < 25 ? best + 1 : best;
+    if (idx >= st.steps.length) idx = st.steps.length - 1;
+    var s = st.steps[idx], dist = hav(st.car, s.loc);
+    if (idx === st.steps.length - 1 && dist < 30) { t.innerHTML = "🏁 მიხვედი"; t.hidden = false; return; }
+    t.textContent = fmtDist(dist) + " · " + s.text;
+    t.hidden = false;
+  }
+  $("b-clear").addEventListener("click", stop(function () { st.route = null; st.steps = []; st.dest = null; $("steps").hidden = true; $("turn").hidden = true; $("b-clear").hidden = true; draw(); }));
+
+  draw();
+})();
+</script>
+</body>
+</html>

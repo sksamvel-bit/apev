@@ -2503,5 +2503,9 @@ body.dock-v2 .dock-controls > .dock-btn { height: 50px; }
 .devices-extra { margin-top: 6px; }
 .devices-extra .devices-btn { flex: 1 1 0; }
 .devices-viewhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
-.devices-list { max-height: 300px; overflow-y: auto; }
+.devices-list { max-height: 190px; overflow-y: auto; }
 a.devices-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+.devices-pre { margin: 4px 0 0; padding: 6px 8px; max-height: 130px; overflow: auto; background: rgba(0, 0, 0, 0.45); border-radius: 8px; color: #b9f6b9; font: 11px/1.35 monospace; white-space: pre-wrap; word-break: break-word; }
+.remote-short { font-size: 0.95rem; color: var(--text-secondary); }
+.remote-short[hidden] { display: none; }
+.remote-short-code { color: #fff; font-size: 1.35rem; letter-spacing: 3px; font-feature-settings: "tnum"; }

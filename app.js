@@ -64,6 +64,13 @@ document.addEventListener("DOMContentLoaded", () => {
   try { initRemoteSession(); } catch (e) { console.error("initRemoteSession error:", e); }
   try { restoreActiveRouteState(); } catch (e) { console.error("restoreActiveRouteState error:", e); }
   try { initCamReport(); } catch (e) { console.error("initCamReport error:", e); }
+  // v3.10.154: index.html switched Lite on by itself on an MCU2 (Intel): say so once, and where to switch it off
+  try {
+    if (localStorage.getItem("teslaLiteAuto") === "1" && !localStorage.getItem("teslaLiteAutoTold")) {
+      localStorage.setItem("teslaLiteAutoTold", "1");
+      setTimeout(() => showToast("⚡ MCU2 ამოიცნო: Lite რეჟიმი ჩაირთო (გამორთვა: პარამეტრები → Lite)", "info", 6000), 4000);
+    }
+  } catch (_) {}
   // v3.10.153: ?accel=1 = the GPS 0–100 timer (accel-timer.js is loaded only then: without the flag it costs nothing)
   if (/[?&]accel=1(&|$)/.test(location.search)) loadAccelTimer();
   window.__appBooted = true;   // index.html: the "იტვირთება… / ↻ ხელახლა" screen is no longer needed
@@ -79,7 +86,14 @@ try {
 } catch (_) {}
 
 // Automotive Client Error Telemetry -> Server Log
+// v3.10.154: the last 15 errors are also kept in the page for the one-tap diagnostics (window.__errLog)
+window.__errLog = [];
+function logClientError(msg, where) {
+  try { window.__errLog.push({ t: Date.now(), msg: String(msg || "?").slice(0, 160), where: String(where || "").slice(0, 80) }); if (window.__errLog.length > 15) window.__errLog.shift(); } catch (_) {}
+}
+window.addEventListener("unhandledrejection", (e) => { const r = e && e.reason; logClientError("promise: " + ((r && r.message) || r), r && r.stack ? String(r.stack).split("\n")[1] : ""); });
 window.addEventListener("error", (event) => {
+  logClientError(event.message || (event.target && event.target.src ? "load failed: " + event.target.src : "error"), event.filename ? String(event.filename).split("/").pop() + ":" + event.lineno : "");
   try {
     const payload = {
       message: event.message,
@@ -146,7 +160,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.153";
+const APP_VERSION = "3.10.154";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -1147,6 +1161,7 @@ function initGeolocation() {
       checkSpeedCameras({ lat, lng }, speed);
       // v3.10.153 ?accel=1 only: the raw speed (not rounded) and the fix's own time stamp
       if (window.__accelHook) window.__accelHook({ t: position.timestamp || Date.now(), kmh: typeof coords.speed === "number" && isFinite(coords.speed) ? coords.speed * 3.6 : speed, lat, lng });
+      if (window.__tripHook) window.__tripHook({ t: position.timestamp || Date.now(), kmh: speed, lat, lng, acc: coords.accuracy });   // v3.10.154 trip log (local only)
       fetchWeatherForPos(lat, lng);
 
       if (routingEngine && routingEngine.isNavigating) {
@@ -2401,7 +2416,7 @@ function initEventListeners() {
     // v3.10.138 (perf audit): Lite mode is read by gmap.js before the Google script loads, so a change reloads the page
     const li = document.getElementById("input-lite");
     if (li) {
-      let was = "0"; try { was = localStorage.getItem("teslaLite") === "1" ? "1" : "0"; localStorage.setItem("teslaLite", li.value === "1" ? "1" : "0"); } catch (_) {}
+      let was = "0"; try { was = localStorage.getItem("teslaLite") === "1" ? "1" : "0"; localStorage.setItem("teslaLite", li.value === "1" ? "1" : "0"); localStorage.removeItem("teslaLiteAuto"); } catch (_) {}   // v3.10.154: the owner's choice from now on
       if ((li.value === "1" ? "1" : "0") !== was) setTimeout(() => location.reload(), 300);
     }
     const lc = document.getElementById("input-limit-chime");   // v3.10.107: read by speed-limit.js limitChangeChime
@@ -2431,6 +2446,7 @@ function initEventListeners() {
     btnRemote.addEventListener("click", () => {
       remoteModal.classList.add("open");
       initRemoteSession();
+      showPairShortCode();
     });
   }
 
@@ -2439,6 +2455,21 @@ function initEventListeners() {
       remoteModal.classList.remove("open");
     });
   }
+}
+
+/** v3.10.154: the 6-digit code for pairing without the QR (the server keeps it 15 min; the phone types it at <host>/p). */
+function showPairShortCode() {
+  const box = document.getElementById("remote-short");
+  if (!box) return;
+  fetch("/api/pair-code", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: getOrGenerateSessionCode() }) })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((j) => {
+      if (!j || !/^\d{6}$/.test(j.short)) { box.hidden = true; return; }
+      document.getElementById("remote-short-code").textContent = j.short.slice(0, 3) + " " + j.short.slice(3);
+      document.getElementById("remote-short-host").textContent = location.host + "/p";
+      box.hidden = false;
+    })
+    .catch(() => { box.hidden = true; });
 }
 
 // Phone Remote Session Management
@@ -2518,7 +2549,7 @@ function initCamReport() {
     try {
       const out = await camRepSend(r);
       if (out.ok) showToast(out.j.merged ? "📷 კამერა მოინიშნა (×" + out.j.n + ")" : "📷 კამერა მოინიშნა: დაადასტურე პარამეტრებში", "success", 2500);
-      else showToast(out.j.error === "too-many" ? "📷 დღის ლიმიტი ამოიწურა" : "📷 ვერ მოინიშნა", "error", 2500);
+      else showToast(out.j.error === "too-many" || out.j.error === "daily-cap" ? "📷 დღის ლიმიტი ამოიწურა" : "📷 ვერ მოინიშნა", "error", 2500);
       camRepFlush();
     } catch (_) {
       const q = camRepQueue(); q.push(r); camRepSaveQueue(q);
@@ -2717,6 +2748,12 @@ function initRemoteSession() {
   function render() {
     if (!el || window.__benchActive) return;   // the HUD itself must not load the test
     fetchGoogleUsage();
+    el.textContent = hudLines(el).join("\n");
+  }
+  /** The HUD's lines. st keeps the frame counters between two calls (the HUD element, or the diagnostics' own object).
+   *  coarse (v3.10.154 diagnostics): the GPS positions rounded to ~1 km. */
+  function hudLines(st, coarse) {
+    const el = st;
     const ours = !!(window.map && window.carMarker);   // v3.10.144: under the Google map our map may not exist at all
     const d = window.__dbg || { fixes: [] }, fx = d.fixes, now = Date.now();
     const last = fx[fx.length - 1], prev = fx[fx.length - 2];
@@ -2754,9 +2791,56 @@ function initRemoteSession() {
       hnLine(),
       voiceLine()
     ];
-    fx.slice(-5).forEach(q => lines.push(((now - q.t) / 1000).toFixed(1).padStart(5) + "s  " + q.lat.toFixed(5) + "," + q.lng.toFixed(5) + "  a" + f(q.acc, 0) + " s" + f(q.spd) + " h" + f(q.hdg, 0)));
-    el.textContent = lines.join("\n");
+    const dp = coarse ? 2 : 5;
+    fx.slice(-5).forEach(q => lines.push(((now - q.t) / 1000).toFixed(1).padStart(5) + "s  " + q.lat.toFixed(dp) + "," + q.lng.toFixed(dp) + "  a" + f(q.acc, 0) + " s" + f(q.spd) + " h" + f(q.hdg, 0)));
+    return lines;
   }
+
+  // ---- v3.10.154 one-tap diagnostics: the HUD text (measured over 2 s, so fps is real), the last JS errors, the last rotation
+  // test and the full test table go to /api/diag; the owner reads them in the devices panel (no more HUD photos). ----
+  async function collectDiagnostics() {
+    gUsageAt = 0; fetchGoogleUsage();
+    const st = {};
+    try { hudLines(st, true); } catch (_) {}
+    await new Promise((r) => setTimeout(r, 2000));
+    let lines = [];
+    try { lines = hudLines(st, true); } catch (e) { lines = ["HUD: " + (e && e.message)]; }
+    const errs = (window.__errLog || []).map((x) => new Date(x.t).toLocaleTimeString() + "  " + x.msg + (x.where ? "  @ " + x.where : ""));
+    const b = window.__benchLast;
+    const suite = readSuite();
+    const out = [
+      "🩺 v" + APP_VERSION + "  " + new Date().toLocaleString() + "  uptime " + Math.round(performance.now() / 1000) + "s",
+      "map: " + (window.GMapMode && window.GMapMode.isOpen() ? "Google " + (window.GMapMode.isVector() ? "3D/vector" : "classic") : "ours") + "  lite " + (PERF.lite ? "yes" : "no") + "  hw " + (localStorage.getItem("tesla_nav_hw") || "?") + "  liteAuto " + (localStorage.getItem("teslaLiteAuto") === "1" ? "yes" : "no"),
+      "WebGL: " + gpuName(),
+      "ua: " + navigator.userAgent.slice(0, 160),
+      "", ...lines, "",
+      "errors (" + errs.length + "):", ...(errs.length ? errs : ["-"]),
+      "", "last rotation test: " + (b ? b.map + " map " + b.mapFps.toFixed(1) + "/s ui " + Math.round(b.uiFps) + " fps max pause " + Math.round(b.maxPauseMs) + " ms cpu " + Math.round(b.cpuMs || 0) + " ms" : "-")
+    ];
+    if (suite && suite.results && suite.results.length) {
+      out.push("full test (" + new Date(suite.started).toLocaleString() + "):");
+      suite.results.forEach((r, i) => out.push((i + 1) + ". " + (r ? r.name + "  " + Math.round(r.uiFps) + " fps  " + r.mapFps.toFixed(1) + "/s  " + Math.round(r.maxPauseMs) + " ms" + (r.rt && r.rt !== "VECTOR" ? "  " + r.rt : "") : "—")));
+    }
+    return out.join("\n");
+  }
+  let diagBusy = false;
+  async function sendDiagnostics() {
+    if (diagBusy) return false;
+    diagBusy = true;
+    showToast("🩺 დიაგნოსტიკა გროვდება (2 წმ)…", "info", 2000);
+    try {
+      const text = await collectDiagnostics();
+      const r = await fetch("/api/diag", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version: APP_VERSION, text }) });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) { showToast("🩺 გაიგზავნა (#" + j.id + "): პარამეტრები → მოწყობილობები → 🩺", "success", 4000); return true; }
+      showToast(r.status === 429 ? (j.error === "daily-cap" ? "🩺 დღის ლიმიტი ამოიწურა" : "🩺 საათში 10-ზე მეტი არ იგზავნება") : "🩺 ვერ გაიგზავნა (" + (j.error || r.status) + ")", "error", 3500);
+    } catch (_) {
+      showToast("🩺 კავშირის შეცდომა", "error", 3000);
+    } finally { diagBusy = false; }
+    return false;
+  }
+  window.sendDiagnostics = sendDiagnostics;
+  window.collectDiagnostics = collectDiagnostics;
   // ---- v3.10.78 rotation benchmark (Samvel's goal: the map must rotate as smoothly as Tesla's own map) ----
   // 10 s of a synthetic drive around a circle (29 km/h, 36 deg/s = one full turn, like a roundabout) through the SAME follow
   // camera the real GPS uses; real fixes are held back meanwhile. Measures: map renders per second, screen frames per second
@@ -2849,12 +2933,20 @@ function initRemoteSession() {
       suiteBtn.style.cssText = "position:fixed;left:8px;bottom:172px;z-index:99999;min-height:44px;padding:8px 14px;border-radius:10px;border:1px solid #7CFC7C;background:rgba(0,0,0,.85);color:#7CFC7C;font:600 14px sans-serif;";
       suiteBtn.addEventListener("click", (e) => { e.stopPropagation(); startSuite(); });
       document.body.appendChild(suiteBtn);
+      const diagBtn = document.createElement("button");   // v3.10.154
+      diagBtn.id = "diag-send-btn";
+      diagBtn.type = "button";
+      diagBtn.textContent = "🩺 დიაგნოსტიკის გაგზავნა";
+      diagBtn.style.cssText = "position:fixed;left:8px;bottom:224px;z-index:99999;min-height:44px;padding:8px 14px;border-radius:10px;border:1px solid #7CFC7C;background:rgba(0,0,0,.85);color:#7CFC7C;font:600 14px sans-serif;";
+      diagBtn.addEventListener("click", (e) => { e.stopPropagation(); sendDiagnostics(); });
+      document.body.appendChild(diagBtn);
       timer = setInterval(render, 250);
     } else if (!on && el) {
       clearInterval(timer); el.remove(); el = null;
       gUsageAt = 0;   // the next open reads fresh counters
       if (benchBtn) { benchBtn.remove(); benchBtn = null; }
       const sb = document.getElementById("bench-suite-btn"); if (sb) sb.remove();
+      const db = document.getElementById("diag-send-btn"); if (db) db.remove();
     }
   }
   window.toggleDebugHud = toggle;
