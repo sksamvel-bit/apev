@@ -835,6 +835,33 @@ html, body {
   color: #34d399;
 }
 
+/* v3.10.155: charger on the way when the arrival estimate is below 15 % (route-extras.js) */
+.preview-charger-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: var(--radius-md);
+  padding: 6px 10px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #fbbf24;
+}
+.preview-charger-row[hidden], .preview-charger-btn[hidden] { display: none; }
+.preview-charger-row span { flex: 1; min-width: 0; }
+.preview-charger-btn {
+  flex: 0 0 auto;
+  min-height: 40px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: #f59e0b;
+  color: #111;
+  font-weight: 800;
+  font-size: 0.85rem;
+}
+
 .preview-actions-row {
   display: flex;
   gap: 8px;
@@ -2509,3 +2536,15 @@ a.devices-btn { display: inline-flex; align-items: center; justify-content: cent
 .remote-short { font-size: 0.95rem; color: var(--text-secondary); }
 .remote-short[hidden] { display: none; }
 .remote-short-code { color: #fff; font-size: 1.35rem; letter-spacing: 3px; font-feature-settings: "tnum"; }
+
+/* v3.10.155: hazards (button, menu, badge), the "home in N min" chip, the ETA link row */
+.hazard-btn { border-color: rgba(245, 158, 11, 0.6); color: #fde68a; }
+.hazard-badge { border-color: #f59e0b; color: #fde68a; cursor: pointer; }
+.hazard-menu { position: fixed; left: 16px; bottom: 100px; z-index: 960; display: flex; gap: 8px; padding: 8px; border-radius: 16px; background: rgba(14, 18, 26, 0.97); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: var(--shadow-card); }
+.hazard-menu button { min-width: 120px; min-height: 56px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.2); background: #1f2937; color: #fff; font-size: 1.05rem; font-weight: 800; }
+.hazard-menu button.close { min-width: 56px; }
+.home-chip { position: fixed; left: 50%; top: 64px; transform: translateX(-50%); z-index: 940; min-height: 52px; padding: 0 20px; border-radius: 26px; border: 1px solid rgba(0, 210, 255, 0.5); background: rgba(14, 18, 26, 0.96); color: #fff; font-size: 1.1rem; font-weight: 800; box-shadow: var(--shadow-card); }
+.eta-share-row { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.eta-share-btn { min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(0, 210, 255, 0.5); background: rgba(0, 210, 255, 0.08); color: #fff; font-size: 0.95rem; font-weight: 700; }
+.eta-share-btn.active { background: rgba(16, 185, 129, 0.2); border-color: #10b981; }
+.eta-share-url { font-size: 0.8rem; color: var(--accent-cyan); word-break: break-all; }

@@ -22,7 +22,7 @@ const STATIC_WHITELIST = new Set([
   'maplibre-gl.js','maplibre-gl.css','map-gl.js',
   'app.js','routing.js','traffic.js','traffic-signals.js','chargers.js','charger-list.js','search.js','tesla-style.js',
   'battery.js','weather.js','devices-panel.js','speech.js','turn-audio.js','speed-limit.js','speed-cameras.js',
-  'sim-drive.js','gmap.js','accel-timer.js','lite.html','trip-log.js',
+  'sim-drive.js','gmap.js','accel-timer.js','lite.html','trip-log.js','eta.html','drive-extras.js','route-extras.js',
   'manifest.json','icon.svg','icon-192.png','icon-512.png','sw.js'
 ]);
 
@@ -287,7 +287,7 @@ function isRateLimitedTelemetry(ip) {
 }
 
 const PUBLIC_AUTH_PATHS = new Set([
-  '/healthz', '/api/info', '/remote.html', '/p', '/manifest.json',
+  '/healthz', '/api/info', '/remote.html', '/p', '/eta', '/eta.html', '/api/eta', '/manifest.json',
   '/icon.svg', '/icon-192.png', '/icon-512.png', '/sw.js',
   '/api/auth/pin', '/api/telemetry/error', '/api/csp-report'
 ]);
@@ -1160,6 +1160,7 @@ const CAMREP_STORE = quotaAdapter
 const CAMREP_FILE = path.join(process.env.DATA_DIR || PUBLIC_DIR, 'camera-reports.json');
 const CAMREP_MAX = 300, CAMREP_PER_DAY = 40, CAMREP_SAME_M = 40;
 let camReports = null, camReportsLoading = null;
+const hazardHits = new Map();       // ip -> { day, n } (v3.10.155)
 const camReportHits = new Map();   // ip -> { day, n }
 function loadCamReports() {
   if (camReports) return Promise.resolve(camReports);
@@ -1312,6 +1313,106 @@ function pairTriesLimited(ip) {
   return ++r.n > 10;
 }
 
+/** v3.10.155: whose data this is: the owner's devices share one record, each guest PIN its own, the open mode one. */
+function accountKey(req) {
+  if (!RAW_PINS.length) return 'open';
+  const me = currentDevice(req);
+  if (!me) return null;
+  return me.kind === 'master' ? 'master' : 'g:' + String(me.id || '').slice(0, 16);
+}
+
+/**
+ * v3.10.155: temporary hazards (👮 police, 💥 crash, 🚧 road works): one tap in the car, shared with every signed-in device, gone by
+ * themselves after 1-2 h. A second report of the same kind within 150 m refreshes it (×2). Kept in memory and in Upstash
+ * (<UPSTASH_REDIS_KEY>_hazards, read once at start) under the shared daily write cap; the list is served from memory.
+ */
+const HAZARD_TTL_MIN = { police: 60, crash: 90, works: 120 };
+const HAZARD_MAX = 200, HAZARD_SAME_M = 150;
+const HAZARD_STORE = quotaAdapter
+  ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_hazards', timeoutMs: 6000 })
+  : null;
+const HAZARD_FILE = path.join(process.env.DATA_DIR || PUBLIC_DIR, 'hazards.json');
+let hazards = null, hazardsLoading = null;
+function loadHazards() {
+  if (hazards) return Promise.resolve(hazards);
+  if (!hazardsLoading) {
+    hazardsLoading = (async () => {
+      let v = null;
+      if (HAZARD_STORE) v = await HAZARD_STORE.load();
+      else { try { v = JSON.parse(fs.readFileSync(HAZARD_FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+      hazards = { seq: Number(v && v.seq) || 0, list: v && Array.isArray(v.list) ? v.list : [] };
+      return hazards;
+    })().finally(() => { hazardsLoading = null; });
+  }
+  return hazardsLoading;
+}
+function pruneHazards(now) { hazards.list = hazards.list.filter((h) => h.exp > now); }
+function saveHazards() {
+  if (HAZARD_STORE) return HAZARD_STORE.save(hazards).catch(() => false);
+  try { fs.writeFileSync(HAZARD_FILE, JSON.stringify(hazards)); } catch (_) { return Promise.resolve(false); }
+  return Promise.resolve(true);
+}
+
+/**
+ * v3.10.155: home / work synced between the devices of one account (the owner's car, phone and PC; each guest its own), and shown
+ * on the paired phone page. Upstash <UPSTASH_REDIS_KEY>_favs under the shared daily write cap; a local file without Upstash.
+ */
+const FAVS_STORE = quotaAdapter
+  ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_favs', timeoutMs: 6000 })
+  : null;
+const FAVS_FILE = path.join(process.env.DATA_DIR || PUBLIC_DIR, 'favorites.json');
+let favs = null, favsLoading = null;
+const sessionOwner = new Map();   // pairing code -> account key (set when the signed-in car asks its 6-digit code / syncs)
+function loadFavs() {
+  if (favs) return Promise.resolve(favs);
+  if (!favsLoading) {
+    favsLoading = (async () => {
+      let v = null;
+      if (FAVS_STORE) v = await FAVS_STORE.load();
+      else { try { v = JSON.parse(fs.readFileSync(FAVS_FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+      favs = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+      return favs;
+    })().finally(() => { favsLoading = null; });
+  }
+  return favsLoading;
+}
+function saveFavs() {
+  if (FAVS_STORE) return FAVS_STORE.save(favs).catch(() => false);
+  try { fs.writeFileSync(FAVS_FILE, JSON.stringify(favs)); } catch (_) { return Promise.resolve(false); }
+  return Promise.resolve(true);
+}
+/** One place: { text, lat, lng, name } (coordinates optional: a typed address the car has not looked up yet). */
+function cleanFav(f) {
+  if (!f || typeof f !== 'object') return null;
+  const text = String(f.text || '').trim().slice(0, 160);
+  if (!text) return null;
+  const lat = Number(f.lat), lng = Number(f.lng);
+  const out = { text };
+  if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && f.lat != null && f.lng != null) { out.lat = Math.round(lat * 1e6) / 1e6; out.lng = Math.round(lng * 1e6) / 1e6; }
+  if (f.name) out.name = String(f.name).slice(0, 200);
+  return out;
+}
+
+/**
+ * v3.10.155: "where am I, when do I arrive" link for 30 minutes (/eta?t=...). Memory only (no Upstash, no Google): the car posts its
+ * remaining time, distance and position every ~20 s; within 300 m of home / work / the trip start it sends no position (privacy
+ * zone, decided in the car). Nobody can list the links; a link is 96 random bits.
+ */
+const ETA_TTL_MS = 30 * 60 * 1000, ETA_MAX = 200;
+const etaShares = new Map();   // token -> { owner, name, etaAt, remainM, pos, updated, exp, arrived }
+function pruneEta(now) { for (const [k, v] of etaShares) if (v.exp < now) etaShares.delete(k); }
+function cleanEtaUpdate(p) {
+  const o = {};
+  if (p && p.name != null) o.name = String(p.name).slice(0, 80);
+  const etaAt = Number(p && p.etaAt), remainM = Number(p && p.remainM);
+  if (isFinite(etaAt) && etaAt > 0) o.etaAt = etaAt;
+  if (isFinite(remainM) && remainM >= 0) o.remainM = Math.round(remainM);
+  const pos = p && p.pos;
+  if (p && 'pos' in p) o.pos = pos && Math.abs(Number(pos.lat)) <= 90 && Math.abs(Number(pos.lng)) <= 180 ? { lat: Math.round(pos.lat * 1e5) / 1e5, lng: Math.round(pos.lng * 1e5) / 1e5 } : null;
+  if (p && p.arrived) o.arrived = true;
+  return o;
+}
+
 const PIN_LOGIN_HTML = `<!DOCTYPE html>
 <html lang="ka">
 <head>
@@ -1409,7 +1510,7 @@ const server = http.createServer((req, res) => {
   res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(), payment=()');
   if (req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=15552000');
   // v3.10.153: the full policy in report-only mode, on the HTML pages only (it blocks nothing; see CSP_REPORT_ONLY)
-  if (pathname === '/' || pathname === '/index.html' || pathname === '/remote.html' || pathname === '/p' || pathname === '/lite' || pathname === '/lite.html') res.setHeader('Content-Security-Policy-Report-Only', CSP_REPORT_ONLY);
+  if (pathname === '/' || pathname === '/index.html' || pathname === '/remote.html' || pathname === '/p' || pathname === '/lite' || pathname === '/lite.html' || pathname === '/eta' || pathname === '/eta.html') res.setHeader('Content-Security-Policy-Report-Only', CSP_REPORT_ONLY);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -1442,6 +1543,16 @@ const server = http.createServer((req, res) => {
       });
       return;
     }
+  }
+
+  // v3.10.155: GET /api/eta?t= - the public "when do I arrive" link (no PIN: the 96-bit token is the key; rate-limited per IP)
+  if (pathname === '/api/eta') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (isRateLimitedTelemetry(clientIp(req))) return send(429, { error: 'rate' });
+    pruneEta(Date.now());
+    const v = etaShares.get(String(urlObj.searchParams.get('t') || ''));
+    if (!v) return send(404, { error: 'expired' });
+    return send(200, { name: v.name, etaAt: v.etaAt || null, remainM: v.remainM != null ? v.remainM : null, pos: v.pos || null, updated: v.updated, exp: v.exp, arrived: !!v.arrived });
   }
 
   // v3.10.153: CSP report-only violations from the browser (public: the PIN page reports too). Small bodies, rate-limited per IP,
@@ -1969,8 +2080,121 @@ const server = http.createServer((req, res) => {
       const code = String((p && p.code) || '').toUpperCase().trim();
       if (!CODE_RE.test(code)) return send(400, { error: 'bad-code' });
       const r = issuePairCode(code, Date.now());
+      const ak = accountKey(req);   // v3.10.155: the paired phone may show this account's home / work
+      if (ak) { if (sessionOwner.size > 2000) sessionOwner.clear(); sessionOwner.set(code, ak); }
       if (!r) return send(503, { error: 'full' });
       send(200, r);
+    });
+    return;
+  }
+
+  // ---- v3.10.155: hazards, favorites, ETA share (behind the PIN gate) ----
+  if (pathname === '/api/hazards' || pathname === '/api/hazard' || pathname === '/api/hazard-gone') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (pathname === '/api/hazards') {
+      return loadHazards().then(() => { pruneHazards(Date.now()); send(200, { list: hazards.list }); }, () => send(200, { list: [], degraded: true }));
+    }
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 512) req.destroy(); });
+    req.on('end', () => {
+      let p = null;
+      try { p = JSON.parse(body || '{}'); } catch (_) {}
+      if (!p) return send(400, { error: 'json' });
+      const ip = clientIp(req), day = new Date().toISOString().slice(0, 10);   // 40 reports a day per IP, like camera reports
+      if (hazardHits.size > 5000) hazardHits.clear();
+      const hh = hazardHits.get(ip);
+      if (hh && hh.day === day && hh.n >= 40) return send(429, { error: 'too-many' });
+      if (!hh || hh.day !== day) hazardHits.set(ip, { day, n: 1 }); else hh.n++;
+      loadHazards().then(() => {
+        const now = Date.now();
+        pruneHazards(now);
+        if (pathname === '/api/hazard-gone') {
+          const i = hazards.list.findIndex((h) => h.id === Number(p.id));
+          if (i < 0) return send(404, { error: 'unknown' });
+          if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
+          hazards.list.splice(i, 1);
+          return saveHazards().then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, { list: hazards.list }));
+        }
+        const type = String(p.type || '');
+        const lat = Number(p.lat), lon = Number(p.lon), dir = Number(p.dir);
+        if (!HAZARD_TTL_MIN[type] || !(lat >= 36 && lat <= 46 && lon >= 26 && lon <= 51)) return send(400, { error: 'bad' });
+        const same = hazards.list.find((h) => h.type === type && SpeedCameras.distanceM(h.lat, h.lon, lat, lon) <= HAZARD_SAME_M);
+        if (!same && hazards.list.length >= HAZARD_MAX) return send(429, { error: 'full' });
+        if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
+        const exp = now + HAZARD_TTL_MIN[type] * 60000;
+        let h;
+        if (same) { same.exp = exp; same.n = (same.n || 1) + 1; same.t = now; h = same; }
+        else {
+          h = { id: ++hazards.seq, type, lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6, dir: isFinite(dir) && p.dir != null ? Math.round(((dir % 360) + 360) % 360) : null, t: now, exp, n: 1 };
+          hazards.list.push(h);
+        }
+        return saveHazards().then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, { ok: true, hazard: h, list: hazards.list }));
+      }, () => send(503, { error: 'store-unavailable' }));
+    });
+    return;
+  }
+
+  if (pathname === '/api/favorites') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    const key = accountKey(req);
+    if (!key) return send(401, { error: 'Unauthorized' });
+    if (req.method === 'GET') return loadFavs().then(() => send(200, favs[key] || { t: 0 }), () => send(503, { error: 'store-unavailable' }));
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 2048) req.destroy(); });
+    req.on('end', () => {
+      let p = null;
+      try { p = JSON.parse(body || '{}'); } catch (_) {}
+      if (!p) return send(400, { error: 'json' });
+      if (p.code && CODE_RE.test(String(p.code).toUpperCase())) {   // a code bound to one account is not taken over by another (the owner may)
+        const cu = String(p.code).toUpperCase(), had = sessionOwner.get(cu);
+        if (!had || had === key || key === 'master') { if (sessionOwner.size > 2000) sessionOwner.clear(); sessionOwner.set(cu, key); }
+      }
+      if (p.registerOnly) return send(200, { ok: true });
+      loadFavs().then(() => {
+        const cur = favs[key] || { t: 0 };
+        // the server's clock stamps every version (device clocks differ). base = the version the device last synced (0 = never):
+        // a device that never synced does not overwrite what another device saved; a local edit after a sync does.
+        const base = Number(p.base) || 0;
+        if (!base && cur.t) return send(200, Object.assign({ accepted: false }, cur));
+        const rec = { home: cleanFav(p.home), work: cleanFav(p.work), t: Math.max(Date.now(), (cur.t || 0) + 1) };
+        if (JSON.stringify([rec.home, rec.work]) === JSON.stringify([cur.home || null, cur.work || null])) return send(200, Object.assign({ accepted: true }, cur));
+        if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
+        favs[key] = rec;
+        return saveFavs().then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, Object.assign({ accepted: true }, rec)));
+      }, () => send(503, { error: 'store-unavailable' }));
+    });
+    return;
+  }
+
+  if (pathname === '/api/eta-share') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    const owner = accountKey(req);
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 1024) req.destroy(); });
+    req.on('end', () => {
+      let p = null;
+      try { p = JSON.parse(body || '{}'); } catch (_) {}
+      if (!p) return send(400, { error: 'json' });
+      const now = Date.now();
+      pruneEta(now);
+      const tok = String(p.token || '');
+      const cur = tok ? etaShares.get(tok) : null;
+      if (tok && (!cur || cur.owner !== owner)) return send(404, { error: 'unknown' });
+      if (p.stop) { if (cur) etaShares.delete(tok); return send(200, { ok: true }); }
+      if (cur) { Object.assign(cur, cleanEtaUpdate(p), { updated: now }); return send(200, { token: tok, exp: cur.exp }); }
+      if (etaShares.size >= ETA_MAX) return send(503, { error: 'full' });
+      const token = crypto.randomBytes(12).toString('hex');
+      etaShares.set(token, Object.assign({ owner, name: 'დანიშნულება', updated: now, exp: now + ETA_TTL_MS }, cleanEtaUpdate(p)));
+      send(200, { token, exp: now + ETA_TTL_MS, url: '/eta?t=' + token });
     });
     return;
   }
@@ -2089,6 +2313,17 @@ const server = http.createServer((req, res) => {
     return send(200, { code: hit.code });
   }
 
+  // v3.10.155: GET /api/session/favorites?code= - the paired phone shows the car account's home / work (only while that car listens)
+  if (pathname === '/api/session/favorites') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    const code = (urlObj.searchParams.get('code') || '').toUpperCase().trim();
+    const key = CODE_RE.test(code) && sessions.has(code) ? sessionOwner.get(code) : null;
+    if (!key) return send(200, { home: false, work: false });
+    // only whether home / work exist, never the address or coordinates: the code holder (any phone that once scanned the QR) must
+    // not learn where the owner lives; the phone sends { fav: 'home' } and the car resolves its own saved place
+    return loadFavs().then(() => { const f = favs[key] || {}; send(200, { home: !!f.home, work: !!f.work }); }, () => send(200, { home: false, work: false }));
+  }
+
   // API Endpoint: /api/session/status (Check if a car screen is listening)
   if (pathname === '/api/session/status') {
     const code = (urlObj.searchParams.get('code') || '').toUpperCase().trim();
@@ -2160,6 +2395,7 @@ const server = http.createServer((req, res) => {
   if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
   if (reqPath === '/p') reqPath = '/remote.html';      // v3.10.154: the short address the pairing window shows for the 6-digit code
   if (reqPath === '/lite') reqPath = '/lite.html';     // v3.10.154: the spare light page
+  if (reqPath === '/eta') reqPath = '/eta.html';       // v3.10.155: the 30-minute arrival link
 
   // AUDIT FIX: whitelist by bare file name or audio pack file; any directory traversal is rejected
   const name = reqPath.slice(1);

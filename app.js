@@ -160,7 +160,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.154";
+const APP_VERSION = "3.10.155";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -858,6 +858,8 @@ localStorage.setItem("tesla_nav_night_mode", "false");
 
 function toggleNightMode() {
   applyNightMode(!isNightMode);
+  // v3.10.155: a manual choice; drive-extras.js auto night keeps it (also across reloads) until the next sunset / sunrise
+  try { localStorage.setItem("tesla_nav_night_manual", JSON.stringify({ night: isNightMode, at: Date.now() })); } catch (_) {}
   showToast(isNightMode ? "🌙 ღამის რეჟიმი ჩართულია" : "☀️ დღის რეჟიმი ჩართულია", "info", 1800);
 }
 window.toggleNightMode = toggleNightMode; // the Google mode panel has its own 🌙 button
@@ -1628,6 +1630,7 @@ function handleMapClick(latlng) {
 let pendingDestination = null;
 
 // Route Preview (Tesla Model 3 Preview before GO)
+window.prepareRoutePreview = (...a) => prepareRoutePreview(...a);
 async function prepareRoutePreview(destLatLng, destTitle = "დანიშნულების ადგილი", destAddress = "") {
   try {
     // Hide search dropdown if open
@@ -1703,6 +1706,8 @@ function fillPreviewCard(route, destTitle, destAddress) {
     if (kwhEl) kwhEl.textContent = `⚡ ელემენტი: მზადაა`;
     if (arrivalEl) arrivalEl.textContent = `🔋 ჩასვლისას: OK`;
   }
+  // v3.10.155: climbs in the estimate (Open-Meteo heights) + a charger on the way below 15 % (route-extras.js)
+  if (window.RouteExtras) { try { window.RouteExtras.enhance(route); } catch (e) { console.warn("route extras:", e); } }
 }
 
 // User confirms Start Navigation (GO button clicked)
@@ -2631,6 +2636,22 @@ function initRemoteSession() {
         const modal = document.getElementById("remote-modal");
         if (modal) modal.classList.remove("open");
 
+        // v3.10.155: the phone's 🏠 / 🏢 buttons send only { fav } (the phone never gets the address): this car's own saved place
+        if (payload.fav === "home" || payload.fav === "work") {
+          const addr = localStorage.getItem(payload.fav === "home" ? "saved_home" : "saved_work") || "";
+          const label = payload.fav === "home" ? "🏠 სახლი" : "🏢 სამსახური";
+          if (!addr) { showToast(`📍 ${label}: ამ მანქანაში მისამართი არ არის მითითებული`, "warning", 4000); return; }
+          showToast(`📍 ტელეფონიდან: ${label}`, "success", 3000);
+          const known = favCoords()[addr];
+          if (known && isFinite(known.lat) && window.GMapMode && window.GMapMode.isOpen() && window.GMapMode.isEnabled()) {
+            window.GMapMode.openWithDestination({ lat: known.lat, lng: known.lng, name: label, address: known.name || addr })
+              .then((ok) => { if (!ok) handleAddressSearchAndNavigate(addr, label); })
+              .catch(() => handleAddressSearchAndNavigate(addr, label));
+            return;
+          }
+          handleAddressSearchAndNavigate(addr, label);
+          return;
+        }
         showToast(`📍 დანიშნულება მიღებულია ტელეფონიდან: ${payload.name}`, "success", 4000);
         const latlng = { lat: parseFloat(payload.lat), lng: parseFloat(payload.lng) };
         if (!isFinite(latlng.lat) || !isFinite(latlng.lng) || Math.abs(latlng.lat) > 90 || Math.abs(latlng.lng) > 180) return;

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ka">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>როდის ჩავა · apev</title>
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <!-- v3.10.155: the 30-minute "when do I arrive" link shared from the car. No PIN, no map library, no Google: the text, and a link to
+       the position on openstreetmap.org when the car is outside its privacy zone (300 m around home, work and the trip start). -->
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0d1117; color: #e2e8f0; font: 18px/1.45 system-ui, sans-serif; }
+    .card { width: min(92vw, 440px); padding: 22px 22px 18px; border-radius: 18px; background: #161b22; border: 1px solid #30363d; text-align: center; }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    .big { font-size: 46px; font-weight: 900; margin: 6px 0; font-feature-settings: "tnum"; }
+    .sub { color: #94a3b8; font-size: 16px; }
+    a { color: #38bdf8; }
+    .row { margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="title">🚗 გზაშია</h1>
+    <div class="big" id="eta">--:--</div>
+    <div class="sub" id="left">იტვირთება…</div>
+    <div class="row" id="where"></div>
+    <div class="row sub" id="upd"></div>
+  </div>
+<script>
+(function () {
+  var t = (location.search.match(/[?&]t=([0-9a-f]{24})/) || [])[1];
+  var $ = function (id) { return document.getElementById(id); };
+  function two(n) { return (n < 10 ? "0" : "") + n; }
+  function load() {
+    if (!t) { $("left").textContent = "ბმული არასწორია"; return; }
+    fetch("/api/eta?t=" + t, { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : r.status === 404 ? { gone: true } : null; }).then(function (j) {
+      if (!j) return;
+      if (j.gone) { $("title").textContent = "⏱ ბმულს ვადა გაუვიდა"; $("eta").textContent = "—"; $("left").textContent = "მგზავრობა დასრულდა ან 30 წუთი გავიდა"; $("where").textContent = ""; $("upd").textContent = ""; clearInterval(iv); return; }
+      $("title").textContent = j.arrived ? "✅ მივიდა" : "🚗 " + (j.name || "დანიშნულება");
+      if (j.etaAt) { var d = new Date(j.etaAt); $("eta").textContent = two(d.getHours()) + ":" + two(d.getMinutes()); }
+      var min = j.etaAt ? Math.max(0, Math.round((j.etaAt - Date.now()) / 60000)) : null;
+      $("left").textContent = j.arrived ? "ადგილზეა" : (min != null ? "~" + min + " წთ" : "") + (j.remainM != null ? " · დარჩა " + (j.remainM >= 1000 ? (j.remainM / 1000).toFixed(1) + " კმ" : j.remainM + " მ") : "");
+      var w = $("where");
+      w.textContent = "";
+      if (j.pos) { var a = document.createElement("a"); a.href = "https://www.openstreetmap.org/?mlat=" + j.pos.lat + "&mlon=" + j.pos.lng + "#map=15/" + j.pos.lat + "/" + j.pos.lng; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = "📍 ახლა სად არის (რუკა)"; w.appendChild(a); }
+      else if (!j.arrived) w.textContent = "📍 მდებარეობა დამალულია (კონფიდენციალურობის ზონა)";
+      var ago = Math.max(0, Math.round((Date.now() - j.updated) / 1000));
+      $("upd").textContent = "განახლდა " + (ago < 60 ? ago + " წმ" : Math.round(ago / 60) + " წთ") + " წინ · ბმული მოქმედებს " + two(new Date(j.exp).getHours()) + ":" + two(new Date(j.exp).getMinutes()) + "-მდე";
+    }).catch(function () { $("upd").textContent = "კავშირი არ არის, ვცდი ისევ…"; });
+  }
+  var iv = setInterval(load, 20000);
+  load();
+})();
+</script>
+</body>
+</html>

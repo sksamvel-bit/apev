@@ -163,6 +163,7 @@ class SpeedLimitEngine {
    */
   update(lat, lng, currentSpeedKmh = 0, headingDeg = null) {
     const now = performance.now();
+    this.lastSpeedKmh = currentSpeedKmh;   // v3.10.155: read by checkUnpaved
 
     // Throttle checks: if vehicle moved < 25m and < 3s passed, check overspeed alert only
     if (this.lastCheckPos && (now - this.lastCheckTime < 3000)) {
@@ -207,6 +208,7 @@ class SpeedLimitEngine {
   detectSpeedLimit(lat, lng) {
     // Tier 0: OpenStreetMap maxspeed of the road we are actually on (cached tile lookup, synchronous)
     const osm = this.osmLookup(lat, lng);
+    try { this.checkUnpaved(lat, lng, this.lastSpeedKmh || 0); } catch (_) {}   // v3.10.155
     if (osm && osm.limit != null) {
       return { limit: osm.limit, name: osm.name, source: "osm", confidence: osm.confidence };
     }
@@ -463,6 +465,7 @@ class SpeedLimitEngine {
         mType: t["maxspeed:type"] || "",
         mFwd: t["maxspeed:forward"],
         mBwd: t["maxspeed:backward"],
+        unpaved: SpeedLimitEngine.isUnpaved(t.surface, t.highway, t.tracktype) || undefined,   // v3.10.155 (OSM surface)
         pts: el.geometry.map(g => [g.lat, g.lon])
       });
     }
@@ -517,8 +520,53 @@ class SpeedLimitEngine {
       limit: parsed ? parsed.limit : null,
       confidence: parsed ? parsed.confidence : "unknown",
       highway: w.highway,
-      name: w.name || w.highway
+      name: w.name || w.highway,
+      unpaved: !!w.unpaved,
+      id: w.id
     };
+  }
+
+  /** v3.10.155: OSM surface values that mean a dirt / gravel road (a Tesla's low floor and tyres care). */
+  static isUnpaved(surface, highway, tracktype) {
+    const s = String(surface || "").toLowerCase();
+    if (/^(unpaved|dirt|earth|ground|gravel|fine_gravel|compacted|mud|sand|grass|rock|pebblestone|woodchips)$/.test(s)) return true;
+    return highway === "track" && /^grade[2-5]$/.test(String(tracktype || ""));
+  }
+
+  /**
+   * v3.10.155: warns once per road when the car is on, or (navigating) about to reach, an unpaved road: the car's own spot and the
+   * route 150 / 300 / 500 m ahead, from the cached OSM tiles only (no request). At most every 5 s; the same road again after 10 min.
+   */
+  checkUnpaved(lat, lng, speedKmh, now = Date.now()) {
+    if (!this.onUnpaved || now - (this._unpavedAt || 0) < 5000) return null;
+    this._unpavedAt = now;
+    this._unpavedSeen = this._unpavedSeen || new Map();
+    const spots = [{ lat, lng, ahead: 0 }];
+    const re = this.routingEngine;
+    if (re && re.isNavigating && re.activeRoute && re.cumDist && re.cumDist.length && typeof re.progressMeters === "function") {
+      const coords = re.activeRoute.coordinates, cum = re.cumDist, prog = re.progressMeters({ lat, lng });
+      for (const ahead of [150, 300, 500]) {
+        const target = prog + ahead;
+        let k = 0;
+        while (k < cum.length - 1 && cum[k] < target) k++;
+        if (cum[k] >= target && coords[k]) spots.push({ lat: coords[k][0], lng: coords[k][1], ahead });
+      }
+    }
+    const heading = this.osmHeading;
+    for (const sp of spots) {
+      if (sp.ahead) this.osmHeading = null;   // a point on the route: no heading preference there
+      const w = this.osmLookup(sp.lat, sp.lng);
+      this.osmHeading = heading;
+      if (!w || !w.unpaved) continue;
+      if (!sp.ahead && !(speedKmh > 5)) continue;   // parked on it: nothing to warn about yet
+      const last = this._unpavedSeen.get(w.id) || 0;
+      if (now - last < 10 * 60000) continue;
+      this._unpavedSeen.set(w.id, now);
+      if (this._unpavedSeen.size > 200) this._unpavedSeen.delete(this._unpavedSeen.keys().next().value);
+      this.onUnpaved({ ahead: sp.ahead, name: w.name });
+      return sp;
+    }
+    return null;
   }
 
   /**

@@ -14,9 +14,9 @@
   <link rel="apple-touch-icon" href="icon-192.png">
   
   <!-- MapLibre GL CSS (Local Offline) -->
-  <link rel="stylesheet" href="maplibre-gl.css?v=3.10.154">
+  <link rel="stylesheet" href="maplibre-gl.css?v=3.10.155">
   <!-- Custom Stylesheet -->
-  <link rel="stylesheet" href="style.css?v=3.10.154">
+  <link rel="stylesheet" href="style.css?v=3.10.155">
 </head>
 <body>
   <script>
@@ -250,6 +250,10 @@
       <span id="preview-battery-kwh">⚡ ~0.0 kWh</span>
       <span id="preview-battery-arrival">🔋 ჩასვლისას: ~--% (შეფასება)</span>
     </div>
+    <div id="preview-charger-row" class="preview-charger-row" hidden>
+      <span id="preview-charger-text"></span>
+      <button id="btn-preview-charger" class="preview-charger-btn" type="button" hidden>⚡ იქ წასვლა</button>
+    </div>
 
     <!-- Actions: GO and Cancel -->
     <div class="preview-actions-row">
@@ -277,7 +281,12 @@
     <button id="btn-cam-report" class="cam-report-btn" type="button" title="აქ სიჩქარის კამერაა (დაადასტურებ პარამეტრებში)" aria-label="კამერა აქ">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="9" width="12" height="9" rx="2"/><path d="M14 12l4-2v7l-4-2"/><circle cx="8" cy="13.5" r="1.8"/><path d="M19 2.5v5M16.5 5h5"/></svg>
     </button>
+    <!-- v3.10.155: temporary hazards (👮 / 💥 / 🚧), shared by every signed-in device for 1-2 h (drive-extras.js); ?hazards=0 hides the button -->
+    <button id="btn-hazard-report" class="cam-report-btn hazard-btn" type="button" title="პოლიცია / ავარია / სამუშაოები აქ" aria-label="საფრთხე აქ">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/></svg>
+    </button>
     <div id="camera-badge" class="camera-badge" aria-live="polite"></div>
+    <div id="hazard-badge" class="camera-badge hazard-badge" aria-live="polite" title="ორჯერ შეხება: აღარ არის"></div>
   </section>
 
   <!-- RIGHT DOCK CONTROLS (Compact Vertical Touch Strip) -->
@@ -553,6 +562,8 @@
         </div>
         <!-- v3.10.154: without the QR: open <host>/p on the phone and type these 6 digits (valid 15 min) -->
         <div id="remote-short" class="remote-short" hidden>ან ტელეფონში: <b id="remote-short-host">apev.onrender.com/p</b> → <b id="remote-short-code" class="remote-short-code">--- ---</b></div>
+        <!-- v3.10.155: a 30-minute "when do I arrive" link for someone waiting (position hidden within 300 m of home / work / the start) -->
+        <div class="eta-share-row"><button id="btn-eta-share" type="button" class="eta-share-btn">🔗 „როდის მივალ“ ბმული (30 წთ)</button><span id="eta-share-url" class="eta-share-url"></span></div>
         <div id="remote-status-pill" style="font-size: 0.95rem; background: rgba(255,255,255,0.06); padding: 6px 14px; border-radius: 20px; color: var(--text-muted);">
           🟡 ელოდება ტელეფონის დაკავშირებას...
         </div>
@@ -670,7 +681,7 @@
         </div>
       </div>
       <div class="modal-footer">
-        <span class="settings-version-tag" style="margin-right: auto; font-size: 0.8rem; color: var(--text-secondary); opacity: 0.8;">ვერსია: v3.10.154</span>
+        <span class="settings-version-tag" style="margin-right: auto; font-size: 0.8rem; color: var(--text-secondary); opacity: 0.8;">ვერსია: v3.10.155</span>
         <button id="modal-cancel-btn" class="btn-secondary">გაუქმება</button>
         <button id="modal-save-btn" class="btn-primary">შენახვა</button>
       </div>
@@ -679,26 +690,28 @@
 
   <!-- MapLibre GL JS (Local Offline - Hardware Accelerated WebGL Engine) -->
   <!-- v3.10.149 (perf audit A1): maplibre-gl.js (784 KB) is loaded by app.js ensureOurMap() only when our map is needed -->
-  <script src="map-gl.js?v=3.10.154"></script>
+  <script src="map-gl.js?v=3.10.155"></script>
   <!-- QR Code Generator -->
   <!-- Application Engines -->
-  <script src="turn-audio.js?v=3.10.154"></script>
-  <script src="speech.js?v=3.10.154"></script>
-  <script src="weather.js?v=3.10.154"></script>
-  <script src="devices-panel.js?v=3.10.154"></script>
-  <script src="battery.js?v=3.10.154"></script>
-  <script src="chargers.js?v=3.10.154"></script>
-  <script src="charger-list.js?v=3.10.154"></script>
-  <script src="search.js?v=3.10.154"></script>
-  <script src="tesla-style.js?v=3.10.154"></script>
-  <script src="traffic-signals.js?v=3.10.154"></script>
-  <script src="traffic.js?v=3.10.154"></script>
-  <script src="routing.js?v=3.10.154"></script>
-  <script src="speed-limit.js?v=3.10.154"></script>
-  <script src="speed-cameras.js?v=3.10.154"></script>
-  <script src="sim-drive.js?v=3.10.154"></script>
-  <script src="trip-log.js?v=3.10.154"></script>
-  <script src="gmap.js?v=3.10.154"></script>
-  <script src="app.js?v=3.10.154"></script>
+  <script src="turn-audio.js?v=3.10.155"></script>
+  <script src="speech.js?v=3.10.155"></script>
+  <script src="weather.js?v=3.10.155"></script>
+  <script src="devices-panel.js?v=3.10.155"></script>
+  <script src="battery.js?v=3.10.155"></script>
+  <script src="chargers.js?v=3.10.155"></script>
+  <script src="charger-list.js?v=3.10.155"></script>
+  <script src="search.js?v=3.10.155"></script>
+  <script src="tesla-style.js?v=3.10.155"></script>
+  <script src="traffic-signals.js?v=3.10.155"></script>
+  <script src="traffic.js?v=3.10.155"></script>
+  <script src="routing.js?v=3.10.155"></script>
+  <script src="speed-limit.js?v=3.10.155"></script>
+  <script src="speed-cameras.js?v=3.10.155"></script>
+  <script src="sim-drive.js?v=3.10.155"></script>
+  <script src="trip-log.js?v=3.10.155"></script>
+  <script src="gmap.js?v=3.10.155"></script>
+  <script src="app.js?v=3.10.155"></script>
+  <script src="drive-extras.js?v=3.10.155"></script>
+  <script src="route-extras.js?v=3.10.155"></script>
 </body>
 </html>

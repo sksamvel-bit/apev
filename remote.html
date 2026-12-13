@@ -348,6 +348,9 @@
     .pair-row input { flex: 1; min-width: 0; font-size: 1.6rem; letter-spacing: 4px; text-align: center; padding: 10px; border-radius: 10px; border: 1px solid #334155; background: #0b1220; color: #fff; }
     .pair-row button { padding: 0 16px; border-radius: 10px; border: 0; background: #0088ff; color: #fff; font-weight: 800; font-size: 1rem; }
     .pair-msg { margin-top: 8px; font-size: 0.9rem; color: #fbbf24; min-height: 1.2em; }
+    .phone-favs { display: flex; gap: 8px; margin: 0 0 10px; }
+    .phone-favs[hidden] { display: none; }
+    .fav-quick { flex: 1; min-height: 48px; border-radius: 12px; border: 1px solid rgba(0,210,255,0.4); background: rgba(0,210,255,0.08); color: #fff; font-size: 1rem; font-weight: 700; }
   </style>
 </head>
 <body>
@@ -383,6 +386,7 @@
       <span class="voice-pulse-dot"></span>
       <span id="dest-voice-banner-text">🎙️ გისმენთ... თქვით მისამართი</span>
     </div>
+    <div id="phone-favs" class="phone-favs" hidden></div>
     <!-- v3.10.117: departure now (sent to the car at once) or later (planned: the car shows it when it starts) -->
     <div class="plan-row" style="display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:0.95rem;color:#cbd5e1;flex-wrap:wrap;">
       <span>⏰ გამგზავრება:</span>
@@ -551,6 +555,30 @@
         return true;
       } catch (_) { showToast('⚠️ დაგეგმვა ვერ მოხერხდა'); return false; }
     }
+    // v3.10.155: the car account's home / work (synced in the car's settings) as two quick buttons, only while the car listens
+    async function loadFavs() {
+      if (!sessionCode) return;
+      try {
+        const r = await fetch('/api/session/favorites?code=' + encodeURIComponent(sessionCode), { cache: 'no-store' });
+        const j = r.ok ? await r.json() : null;
+        const box = document.getElementById('phone-favs');
+        if (!j || !box) return;
+        box.textContent = '';
+        [['home', '🏠 სახლი'], ['work', '🏢 სამსახური']].forEach(([k, label]) => {
+          if (j[k] !== true) return;   // only "it exists": the car resolves its own home / work (the phone never sees the address)
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'fav-quick';
+          b.textContent = label;
+          b.addEventListener('click', async () => { if (await sendToCar('destination', { name: label, fav: k, lat: 0, lng: 0 })) showToast(`🚀 ${label} გაგზავნილია Tesla-ში!`); });   // always now (a plan needs coordinates)
+          box.appendChild(b);
+        });
+        box.hidden = !box.children.length;
+      } catch (_) {}
+    }
+    loadFavs();
+    setTimeout(loadFavs, 9000);   // the car may connect a moment later
+
     document.getElementById('phone-depart').addEventListener('change', (e) => {
       const at = document.getElementById('phone-depart-at');
       at.hidden = e.target.value !== 'at';

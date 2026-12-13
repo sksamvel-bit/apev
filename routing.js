@@ -370,7 +370,8 @@ class RoutingEngine {
         distanceMeters: Math.round(step.distance || 0),
         durationSec: Math.round(step.duration || 0),
         location: loc,
-        icon: icon
+        icon: icon,
+        lanes: RoutingEngine.laneArrows(step.intersections && step.intersections[0] && step.intersections[0].lanes)   // v3.10.155
       });
     });
 
@@ -448,9 +449,17 @@ class RoutingEngine {
     this.clearAltMarkers();
   }
 
+  /** v3.10.155: navigation events for drive-extras.js (learned roads, the ETA link). */
+  emitNav(type, detail) {
+    try { if (typeof window !== "undefined" && window.dispatchEvent && typeof CustomEvent === "function") window.dispatchEvent(new CustomEvent("nav:" + type, { detail: Object.assign({ src: "osrm" }, detail || {}) })); } catch (_) {}
+  }
+
   startNavigation(silent = false) {
     this.clearAlternatives(); // driving: only the chosen route stays on the map (fewer layers/markers on the MCU2)
+    const wasNav = this.isNavigating;
     this.isNavigating = true;
+    const ar = this.activeRoute;
+    if (!wasNav && !this.isRerouting && !this._navQuiet && ar) this.emitNav("start", { dest: ar.destination ? { lat: ar.destination.lat, lng: ar.destination.lng, name: ar.destName } : null, durSec: ar.durationSeconds || null });
     this.announced = new Set();
     if (this.steps.length > 0) {
       this.updateManeuverHUD(this.steps[this.currentStepIndex], this.steps[this.currentStepIndex].distanceMeters);
@@ -550,6 +559,7 @@ class RoutingEngine {
     const totalLen = this.cumDist[this.cumDist.length - 1];
     if (!this.arrivalFired && idx >= this.steps.length - 1 && totalLen - progress < 40) {
       this.arrivalFired = true;
+      this.emitNav("arrive", { pos: currentLatLng });
       if (this.onArrival) this.onArrival();
     }
 
@@ -566,6 +576,11 @@ class RoutingEngine {
 
     // Update summary ETA & remaining distance
     this.updateRouteSummary(currentLatLng);
+    if (Date.now() - (this.navEvtAt || 0) > 15000) {   // v3.10.155: every 15 s, for the ETA link
+      this.navEvtAt = Date.now();
+      const rem = this.remainingRouteMeters(currentLatLng), tot = this.activeRoute.distanceMeters || 1;
+      this.emitNav("eta", { pos: currentLatLng, remainM: Math.round(rem), remainSec: Math.round((this.activeRoute.durationSeconds || 0) * Math.min(1, rem / tot)), name: this.activeRoute.destName });
+    }
 
     return upcomingSignal;
   }
@@ -589,7 +604,9 @@ class RoutingEngine {
 
     try {
       dest.name = destName;
-      await this.calculateRoute(currentLatLng, dest, true, { fit: false, silent: true });
+      this._navQuiet = true;   // clearRoute() inside resets isRerouting; this keeps the trip events quiet until the new route runs
+      try { await this.calculateRoute(currentLatLng, dest, true, { fit: false, silent: true }); } finally { this._navQuiet = false; }
+      this.emitNav("reroute", { from: currentLatLng, durSec: this.activeRoute && this.activeRoute.durationSeconds });
     } catch (err) {
       console.warn("Auto-reroute failed (old route kept):", err);
       if (window.showToast) window.showToast("გადათვლა ვერ მოხერხდა — ძველი მარშრუტი რჩება", "error", 3000);
@@ -623,9 +640,24 @@ class RoutingEngine {
     return Math.hypot(px - projX, py - projY);
   }
 
-  // Fake lanes removed: no real lane data -> show nothing
-  getLaneGuidance(icon) {
-    return [];
+  // v3.10.155: real lanes from OSM turn:lanes via OSRM (step.lanes); none when OSM has no lane data there
+  getLaneGuidance(icon, step) {
+    return (step && step.lanes) || [];
+  }
+
+  /**
+   * v3.10.155: OSRM lanes ([{ indications: ["left","straight"], valid }]) -> [{ arrow, recommended }] for the HUD, or [] when there is
+   * nothing to choose (fewer than 2 lanes, or every lane is fine / none is). valid = a lane that takes the route's turn.
+   */
+  static laneArrows(lanes) {
+    if (!Array.isArray(lanes) || lanes.length < 2 || lanes.length > 8) return [];
+    const valid = lanes.filter((l) => l && l.valid).length;
+    if (!valid || valid === lanes.length) return [];
+    const A = { "sharp left": "↙", left: "←", "slight left": "↖", straight: "↑", none: "↑", "slight right": "↗", right: "→", "sharp right": "↘", uturn: "↶" };
+    return lanes.map((l) => {
+      const ind = (l && Array.isArray(l.indications) ? l.indications : []).filter((x) => A[x]);
+      return { arrow: (ind.length ? ind.slice(0, 2).map((x) => A[x]).join("") : "↑"), recommended: !!(l && l.valid) };
+    });
   }
 
   updateManeuverHUD(step, distMeters) {
@@ -639,7 +671,7 @@ class RoutingEngine {
         streetName: step.streetName,
         distanceStr: formattedDist,
         icon: step.icon,
-        lanes: this.getLaneGuidance(step.icon)
+        lanes: distMeters < 1000 ? this.getLaneGuidance(step.icon, step) : []   // v3.10.155: only on the approach
       });
     }
   }
@@ -676,6 +708,7 @@ class RoutingEngine {
   }
 
   clearRoute() {
+    if (this.isNavigating && !this._navQuiet) this.emitNav("stop");   // a reroute replaces the route: same trip, no stop/start
     this.isNavigating = false;
     this.offRouteStrikes = 0;
     this.isRerouting = false;

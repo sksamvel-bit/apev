@@ -1211,12 +1211,18 @@
       if (S.glide) { S.glide.setFix(fix, performance.now(), snap); wakeCar(); }
       const left = S.carAlong != null && rt && rt.cum ? rt.cum[rt.cum.length - 1] - S.carAlong : null;
       if (S.place && S.place.loc && hasArrived(meters(pos, S.place.loc), left)) {
+        emitNav("arrive", { pos });
         stopNavigation();
         setStatus("დანიშნულების ადგილზე ხართ", 5000);
         speak("დანიშნულების ადგილზე მიხვედით");
         return;
       }
       if (Date.now() - (S.navSavedAt || 0) > 30000) saveNav();
+      if (rt && left != null && Date.now() - (S.navEvtAt || 0) > 15000) {   // v3.10.155: every 15 s, for the ETA link
+        S.navEvtAt = Date.now();
+        const tot = rt.cum[rt.cum.length - 1] || 1;
+        emitNav("eta", { pos, remainM: Math.round(left), remainSec: Math.round(liveRemainSec((rt.durationSec || 0) * Math.min(1, left / tot), S.pace ? S.pace.pace() : 1)), name: S.place && S.place.name });
+      }
       updateNavBanner();
       updateSignal(pos, fix.headingDeg);
       updateHazards(pos, fix.headingDeg);
@@ -1841,6 +1847,11 @@
     setStatus("გადავედით სწრაფ გზაზე", 3000);
   }
 
+  /** v3.10.155: navigation events for drive-extras.js (learned roads, the ETA link): nav:start / reroute / eta / arrive / stop. */
+  function emitNav(type, detail) {
+    try { if (typeof window !== "undefined" && window.dispatchEvent && typeof CustomEvent === "function") window.dispatchEvent(new CustomEvent("nav:" + type, { detail: Object.assign({ src: "google" }, detail || {}) })); } catch (_) {}
+  }
+
   function startNavigation() {
     if (!S.routes.length) return;
     S.navigating = true; S.follow = true; S.stepIdx = 0; S.segIdx = 0; S.carAlong = null;
@@ -1866,6 +1877,8 @@
     wakeCar();
     updateNavBanner();
     if ((S.lastKmh || 0) < 5) enterOverview("park");   // v3.10.140: standing, the whole route until the car drives off
+    const rt0 = S.routes[S.routeIdx];
+    emitNav("start", { dest: S.place && S.place.loc ? { lat: S.place.loc.lat, lng: S.place.loc.lng, name: S.place.name } : null, durSec: rt0 ? rt0.durationSec : null, from: S.carPos || null });
   }
 
   /** Saves the running navigation; called on start and every 30 s while driving (the 10 min freshness above). */
@@ -1876,6 +1889,7 @@
 
   function stopNavigation() {
     const was = S.navigating;
+    if (was) emitNav("stop");
     if (S.overview) exitOverview();   // v3.10.142: back to the 3D tilt and to following the car (the overview had both off)
     if (was) { try { localStorage.removeItem(NAV_KEY); } catch (_) {} }
     S.navigating = false;
@@ -1915,6 +1929,7 @@
       S.routeIdx = 0;
       S.stepIdx = 0;
       S.segIdx = 0;
+      emitNav("reroute", { from, durSec: routes[0] && routes[0].durationSec });
       if (S.pace) S.pace.reset();   // a new plan (new traffic ETA): the pace is measured against it from now
       S.betterAt = Date.now(); hideBetter();
       drawRoutes();

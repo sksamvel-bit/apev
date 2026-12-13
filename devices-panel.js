@@ -95,6 +95,15 @@
     });
   }
 
+  /** v3.10.155: learned roads (newest first): [{ title, sub, map }]. */
+  function learnedRows(list) {
+    return (Array.isArray(list) ? list.slice().reverse() : []).map((l) => ({
+      title: "🧭 " + (l.dest || "მგზავრობა") + ": " + l.savedMin + " წთ-ით სწრაფად",
+      sub: "გეგმა " + l.plannedMin + " წთ · რეალურად " + l.actualMin + " წთ · " + ago(l.t) + (l.leftAt ? "" : " · გადახვევის ადგილი დამალულია (ზონა)"),
+      map: l.leftAt ? "https://www.google.com/maps?q=" + l.leftAt.lat + "," + l.leftAt.lng : null
+    }));
+  }
+
   /** v3.10.154: diagnostics rows: [{ id, title, text }] (newest first, as the server sends them). */
   function diagRows(data, now) {
     return ((data && data.list) || []).map((r) => ({ id: r.id, title: "🩺 #" + r.id + " · " + (r.device || "?") + (r.version ? " · v" + r.version : "") + " · " + ago(r.t, now), text: r.text || "" }));
@@ -144,7 +153,7 @@
     function renderExtra() {
       const back = button("", "← მოწყობილობები", () => { view = "devices"; render(); });
       const head = el("div", "devices-viewhead");
-      head.appendChild(el("h3", "devices-title", { cams: "📷 მონიშნული კამერები", csp: "🛡️ CSP (მხოლოდ შეტყობინება)", diag: "🩺 დიაგნოსტიკა", trips: "🧾 მგზავრობები (მხოლოდ ამ მანქანაში)" }[view] || ""));
+      head.appendChild(el("h3", "devices-title", { cams: "📷 მონიშნული კამერები", csp: "🛡️ CSP (მხოლოდ შეტყობინება)", diag: "🩺 დიაგნოსტიკა", trips: "🧾 მგზავრობები და 🧭 ნასწავლი გზები (მხოლოდ ამ მანქანაში)" }[view] || ""));
       head.appendChild(back);
       box.appendChild(head);
       const list = el("div", "devices-list");
@@ -172,6 +181,18 @@
         box.appendChild(el("div", "devices-note", "დადასტურებული კამერა გაფრთხილებებს ემატება (OSM-ის კამერებთან ერთად)"));
       } else if (view === "trips") {
         // v3.10.154: the trip log lives in this browser only (trip-log.js); nothing comes from the server
+        // v3.10.155: learned roads first (a detour that was faster than the plan), local only like the trips
+        let learned = [];
+        try { learned = JSON.parse(localStorage.getItem("tesla_nav_learned") || "[]"); } catch (_) {}
+        for (const it of learnedRows(learned)) {
+          const row = el("div", "devices-row current");
+          const info = el("div", "devices-info");
+          info.appendChild(el("div", "devices-name", it.title));
+          info.appendChild(el("div", "devices-meta", it.sub));
+          row.appendChild(info);
+          if (it.map) { const a = el("a", "devices-btn", "🗺️"); a.href = it.map; a.target = "_blank"; a.rel = "noopener noreferrer"; a.addEventListener("click", (e) => e.stopPropagation()); row.appendChild(a); }
+          list.appendChild(row);
+        }
         const log = window.tripLog, r = tripRows(log ? log.list() : []);
         if (!r.length) list.appendChild(el("div", "devices-meta", "ჯერ არაფერია: მგზავრობა ჩაიწერება 300 მ-ზე მეტზე, 5 წთ გაჩერების მერე"));
         for (const it of r) {
@@ -347,5 +368,5 @@
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
   }
 
-  return { ago, rows, icon, errorText, camRows, cspRows, diagRows, tripRows };
+  return { ago, rows, icon, errorText, camRows, cspRows, diagRows, tripRows, learnedRows };
 });
