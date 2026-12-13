@@ -24,12 +24,32 @@
     return 12742 * Math.asin(Math.min(1, Math.sqrt(a)));
   }
 
-  /** Every query word must be a prefix of some word of the haystack (so "tbi rus" finds "Tbilisi, Rustaveli"). */
+  /**
+   * v3.10.156: Georgian typed with Latin letters ("rustavelis gamziri" -> "რუსთაველის გამზირი"), the way people write it in chats:
+   * digraphs first (ch, kh, sh, zh, ts, dz, gh), an apostrophe marks the ejectives (k' p' t' ts' ch'), plain k/p/t = ქ/ფ/თ.
+   * Returns null when the text has no Latin letters or already has Georgian ones.
+   */
+  const LAT2KA = [["ts'", "წ"], ["ch'", "ჭ"], ["k'", "კ"], ["p'", "პ"], ["t'", "ტ"], ["q'", "ყ"], ["ch", "ჩ"], ["kh", "ხ"], ["sh", "შ"], ["zh", "ჟ"], ["ts", "ც"], ["dz", "ძ"], ["gh", "ღ"],
+    ["a", "ა"], ["b", "ბ"], ["g", "გ"], ["d", "დ"], ["e", "ე"], ["v", "ვ"], ["z", "ზ"], ["t", "თ"], ["i", "ი"], ["k", "ქ"], ["l", "ლ"], ["m", "მ"], ["n", "ნ"],
+    ["o", "ო"], ["p", "ფ"], ["r", "რ"], ["s", "ს"], ["u", "უ"], ["f", "ფ"], ["q", "ყ"], ["y", "ყ"], ["x", "ხ"], ["j", "ჯ"], ["h", "ჰ"], ["c", "ც"], ["w", "წ"]];
+  function latinToGeorgian(text) {
+    const t = normalize(text).replace(/[`’]/g, "'");
+    if (!/[a-z]/.test(t) || /[\u10D0-\u10FF]/.test(t)) return null;
+    let out = "";
+    for (let i = 0; i < t.length;) {
+      const hit = LAT2KA.find(([lat]) => t.startsWith(lat, i));
+      if (hit) { out += hit[1]; i += hit[0].length; } else { out += t[i] === "'" ? "" : t[i]; i++; }
+    }
+    return out;
+  }
+
+  /** Every query word must be a prefix of some word of the haystack (so "tbi rus" finds "Tbilisi, Rustaveli"); Latin-typed Georgian too. */
   function matches(query, haystack) {
-    const qw = normalize(query).split(" ").filter(Boolean);
-    if (!qw.length) return false;
     const hw = normalize(haystack).split(/[\s,.\-/()]+/).filter(Boolean);
-    return qw.every((q) => hw.some((h) => h.startsWith(q)));
+    const test = (q0) => { const qw = normalize(q0).split(" ").filter(Boolean); return qw.length > 0 && qw.every((q) => hw.some((h) => h.startsWith(q))); };
+    if (test(query)) return true;
+    const ka = latinToGeorgian(query);
+    return !!ka && test(ka);
   }
 
   /**
@@ -164,5 +184,5 @@
     return km < 1 ? Math.round(km * 10) * 100 + " მ" : (km < 10 ? km.toFixed(1) : String(Math.round(km))) + " კმ";
   }
 
-  return { normalize, matches, rankLocal, addRecent, sortByDistance, formatKm, distKm, photonToResults, mergeResults, resultTitle, mapsLinkKind, extractUrl, parseMapsUrl, MAPS_SHORT_HOSTS, MAX_RECENTS };
+  return { latinToGeorgian, normalize, matches, rankLocal, addRecent, sortByDistance, formatKm, distKm, photonToResults, mergeResults, resultTitle, mapsLinkKind, extractUrl, parseMapsUrl, MAPS_SHORT_HOSTS, MAX_RECENTS };
 });

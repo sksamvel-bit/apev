@@ -411,6 +411,20 @@ class TrafficSignalsEngine {
    * Nearest signal ahead (15-350 m, +-50 deg of heading) that lies on the active route (<= 30 m from the route line).
    * Without a route (or when the car is far from it) only the heading filter applies.
    */
+  /** v3.10.156: is there a known traffic light within maxM of this point (the loaded tiles only; no request)? */
+  signalNear(lat, lng, maxM = 30) {
+    const [ci, cj] = this.tileIndex(lat, lng);
+    for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {
+      const t = this.tiles.get(this.tileKey(ci + di, cj + dj));
+      if (!t) continue;
+      for (const sg of t.sigs) {
+        if (Math.abs(sg.lat - lat) > 0.0005 || Math.abs(sg.lon - lng) > 0.0007) continue;
+        if (this.haversineMeters(lat, lng, sg.lat, sg.lon) <= maxM) return true;
+      }
+    }
+    return false;
+  }
+
   findUpcomingSignal(currentPos, headingDeg, routeCoordinates) {
     if (!currentPos) return null;
     this.ensureAround(currentPos.lat, currentPos.lng, headingDeg); // fire and forget

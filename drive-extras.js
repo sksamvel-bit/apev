@@ -106,6 +106,16 @@
     const hookUnpaved = () => {
       const sl = window.speedLimitEngine;
       if (!sl) return false;
+      // v3.10.156 (45, 46): bus lane / hazard sign / conditional limit from the same OSM road data
+      sl.onWayNote = (n) => {
+        const sp = window.speechAssistant;
+        if (n.kind === "bus") toast("🚌 ამ ქუჩაზე ავტობუსის ზოლია: ის ზოლი არ დაიკავო (ჯარიმა)", "info", 5000);
+        else if (n.kind === "cond") toast("🚦 პირობითი სიჩქარის ლიმიტი აქ: " + n.value, "info", 5000);
+        else if (n.kind === "hazard") {
+          toast("⚠️ " + n.value + (n.ahead ? " წინ ~" + n.ahead + " მ-ში" : " (ამ მონაკვეთზე)"), "warning", 6000);
+          if (sp && sp.speak) sp.speak("ყურადღება, " + n.value);
+        }
+      };
       sl.onUnpaved = (u) => {
         const where = u && u.ahead > 0 ? "წინ ~" + (Math.round(u.ahead / 50) * 50) + " მ-ში" : "აქ";
         toast("⚠️ გრუნტის გზა " + where + (u && u.name ? " (" + u.name + ")" : ""), "warning", 5000);
@@ -126,9 +136,21 @@
       // a page reload (shift into R) restores the navigation and starts it again: the same trip goes on (start time, start place)
       let old = null; try { old = JSON.parse(ls("tesla_nav_trip") || "null"); } catch (_) {}
       if (old && old.dest && d.dest && Date.now() - old.startAt < 4 * 3600e3 && distanceM(old.dest, d.dest) < 100) trip = old;
-      else trip = { startAt: Date.now(), plannedSec: d.durSec || 0, destName: d.dest && d.dest.name, dest: d.dest, from: carPos() ? Object.assign({}, carPos()) : null, reroutes: 0, leftAt: null };
+      else trip = { startAt: Date.now(), plannedSec: d.durSec || 0, distM: d.distM || 0, destName: d.dest && d.dest.name, dest: d.dest, from: carPos() ? Object.assign({}, carPos()) : null, reroutes: 0, leftAt: null };
       saveTrip();
       if (eta.token) etaPush({ name: (d.dest && d.dest.name) || "დანიშნულება" });
+    });
+    // ---- 24: after a reroute, "+3 წთ / −2 წთ" against the time that was left on the old route ----
+    let lastRemainSec = null, lastRemainAt = 0;
+    window.addEventListener("nav:eta", (e) => { const d = e.detail || {}; if (isFinite(d.remainSec)) { lastRemainSec = d.remainSec; lastRemainAt = Date.now(); } });
+    window.addEventListener("nav:start", () => { lastRemainSec = null; });
+    window.addEventListener("nav:reroute", (e) => {
+      const d = e.detail || {};
+      if (lastRemainSec == null || !isFinite(d.durSec) || Date.now() - lastRemainAt > 60000) return;
+      const left = Math.max(0, lastRemainSec - (Date.now() - lastRemainAt) / 1000);
+      const dm = Math.round((d.durSec - left) / 60);
+      lastRemainSec = d.durSec; lastRemainAt = Date.now();
+      toast(dm === 0 ? "🔄 ახალი მარშრუტი: დრო იგივეა" : "🔄 ახალი მარშრუტი: " + (dm > 0 ? "+" : "−") + Math.abs(dm) + " წთ", dm > 2 ? "warning" : "info", 4000);
     });
     window.addEventListener("nav:reroute", (e) => {
       if (!trip) return;
@@ -137,7 +159,33 @@
       if (!trip.leftAt && from && !isPrivate(from, privatePlaces())) trip.leftAt = { lat: +(+from.lat).toFixed(4), lng: +(+from.lng).toFixed(4) };
       saveTrip();
     });
-    window.addEventListener("nav:arrive", () => {
+    // v3.10.156 (34): the last bit on foot: the route ends on the road, the place is 60+ m away (a park, a big building): a QR the
+    // phone scans for walking directions (a plain Google Maps link, no key, nothing sent from here). Gone after 60 s or on a tap.
+    async function walkCard(dest, from) {
+      if (!dest || !from || distanceM(from, dest) < 60) return;
+      if (!window.QRCode && window.loadQrLib) { try { await window.loadQrLib(); } catch (_) { return; } }
+      if (!window.QRCode) return;
+      const old = document.getElementById("walk-card"); if (old) old.remove();
+      const card = document.createElement("div");
+      card.id = "walk-card"; card.className = "walk-card";
+      const t = document.createElement("div"); t.className = "walk-title"; t.textContent = "🚶 ფეხით ~" + Math.round(distanceM(from, dest) / 10) * 10 + " მ: დაასკანერე ტელეფონით";
+      const qr = document.createElement("div"); qr.className = "walk-qr";
+      card.appendChild(t); card.appendChild(qr);
+      card.addEventListener("pointerdown", (e) => e.stopPropagation());
+      card.addEventListener("click", (e) => { e.stopPropagation(); card.remove(); });
+      document.body.appendChild(card);
+      const url = "https://www.google.com/maps/dir/?api=1&destination=" + (+dest.lat).toFixed(6) + "," + (+dest.lng).toFixed(6) + "&travelmode=walking";
+      try { new window.QRCode(qr, { text: url, width: 150, height: 150, colorDark: "#0a0d14", colorLight: "#ffffff", correctLevel: window.QRCode.CorrectLevel.M }); } catch (_) { card.remove(); return; }
+      setTimeout(() => { if (card.isConnected) card.remove(); }, 60000);
+    }
+    window.addEventListener("nav:arrive", (e) => {
+      walkCard(trip && trip.dest, (e && e.detail && e.detail.pos) || carPos()).catch(() => {});
+      // v3.10.156: an 8 s arrival note: the side of the street (OSRM) and the trip's minutes / planned km
+      const side = e && e.detail && e.detail.side;
+      if (trip) {
+        const min = Math.max(1, Math.round((Date.now() - trip.startAt) / 60000));
+        toast("🏁 მიხვედით" + (side ? (side === "left" ? " · მარცხნივ" : " · მარჯვნივ") : "") + " · " + min + " წთ" + (trip.distM ? " · " + (trip.distM / 1000).toFixed(1) + " კმ" : ""), "success", 8000);
+      }
       const l = learnedFrom(trip, Date.now());
       if (l) {
         let all = []; try { all = JSON.parse(ls("tesla_nav_learned") || "[]"); } catch (_) {}
@@ -147,6 +195,7 @@
         toast("🧭 შენი გზა " + l.savedMin + " წთ-ით სწრაფი იყო, ვიდრე დაგეგმილი (პანელში: 🧭)", "success", 5000);
       }
       if (eta.token) etaPush({ arrived: true, remainM: 0, etaAt: Date.now() }, true);
+      try { ageSoc(trip); } catch (_) {}   // v3.10.156 (39)
       trip = null; saveTrip();
     });
     window.addEventListener("nav:stop", () => { trip = null; saveTrip(); });
@@ -226,6 +275,26 @@
         b.addEventListener("click", (e) => { e.stopPropagation(); box.remove(); reportHazard(k); });
         box.appendChild(b);
       }
+      const sos = document.createElement("button");   // v3.10.156 (53)
+      sos.type = "button"; sos.className = "sos"; sos.textContent = "🆘 112";
+      sos.addEventListener("click", (e) => { e.stopPropagation(); box.remove(); sosCard(); });
+      box.appendChild(sos);
+      const mapb = document.createElement("button");   // v3.10.156 (50): "the map is wrong here" -> an OpenStreetMap note
+      mapb.type = "button"; mapb.className = "close"; mapb.textContent = "🗺"; mapb.title = "რუკა აქ არასწორია (OSM შენიშვნა)";
+      mapb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        box.textContent = "";
+        const reasons = { limit: "ლიმიტი არასწორია", closed: "გზა დაკეტილია", turn: "მოხვევა არასწორია", name: "სახელი არასწორია" };
+        for (const k of Object.keys(reasons)) {
+          const b = document.createElement("button"); b.type = "button"; b.textContent = reasons[k];
+          b.addEventListener("click", (ev) => { ev.stopPropagation(); box.remove(); osmNote(k); });
+          box.appendChild(b);
+        }
+        const x2 = document.createElement("button"); x2.type = "button"; x2.className = "close"; x2.textContent = "✕";
+        x2.addEventListener("click", (ev) => { ev.stopPropagation(); box.remove(); });
+        box.appendChild(x2);
+      });
+      box.appendChild(mapb);
       const x = document.createElement("button");
       x.type = "button"; x.className = "close"; x.textContent = "✕";
       x.addEventListener("click", (e) => { e.stopPropagation(); box.remove(); });
@@ -234,6 +303,75 @@
       document.body.appendChild(box);
       setTimeout(() => { if (box.isConnected) box.remove(); }, 10000);
     }
+    /**
+     * v3.10.156 (53): what to tell 112: the place name (Nominatim reverse, the same proxy as the route weather), the exact
+     * coordinates, the road and the nearest hospital found by name search. Shown only on request; nothing is sent anywhere else.
+     */
+    async function sosCard() {
+      const old = document.getElementById("sos-card");
+      if (old) old.remove();
+      const p = carPos();
+      const card = document.createElement("div");
+      card.id = "sos-card"; card.className = "sos-card";
+      card.addEventListener("pointerdown", (e) => e.stopPropagation());
+      const line = (cls, txt) => { const d = document.createElement("div"); d.className = cls; d.textContent = txt; card.appendChild(d); return d; };
+      line("sos-title", "🆘 112: გადაუდებელი დახმარება");
+      if (!p) line("sos-row", "GPS პოზიცია არ არის");
+      else {
+        line("sos-coords", p.lat.toFixed(5) + ", " + p.lng.toFixed(5));
+        const sl = window.speedLimitEngine;
+        const place = line("sos-row", "📍 " + ((sl && sl.currentRoadName && !/^(გზა|—)$/.test(sl.currentRoadName) ? sl.currentRoadName + ", " : "") + "…"));
+        const hosp = line("sos-row", "🏥 საავადმყოფო: იძებნება…");
+        (async () => {
+          try { const r = await fetch("/api/reverse?lat=" + p.lat.toFixed(5) + "&lon=" + p.lng.toFixed(5)); const j = r.ok ? await r.json() : null; place.textContent = place.textContent.replace("…", (j && j.name) || "ადგილი უცნობია"); } catch (_) { place.textContent = place.textContent.replace("…", "ადგილი უცნობია"); }
+          try {
+            const r = await fetch("/api/search?q=" + encodeURIComponent("საავადმყოფო") + "&lat=" + p.lat.toFixed(3) + "&lon=" + p.lng.toFixed(3));
+            const j = r.ok ? await r.json() : [];
+            let best = null;
+            for (const h of Array.isArray(j) ? j : []) { const d = distanceM(p, { lat: +h.lat, lng: +h.lon }); if (isFinite(d) && (!best || d < best.d)) best = { h, d }; }
+            if (best && best.d < 40000) {
+              hosp.textContent = "🏥 " + String(best.h.display_name || "").split(",").slice(0, 2).join(",") + " · " + (best.d / 1000).toFixed(1) + " კმ";
+              const go = document.createElement("button"); go.type = "button"; go.className = "sos-go"; go.textContent = "➜ წაყვანა";
+              go.addEventListener("click", (e) => { e.stopPropagation(); card.remove(); if (window.prepareRoutePreview) window.prepareRoutePreview({ lat: +best.h.lat, lng: +best.h.lon }, "🏥 საავადმყოფო", String(best.h.display_name || "").slice(0, 120)); });
+              card.appendChild(go);
+            } else hosp.textContent = "🏥 ახლოს საავადმყოფო ვერ მოიძებნა";
+          } catch (_) { hosp.textContent = "🏥 ძებნა ვერ მოხერხდა"; }
+        })();
+      }
+      line("sos-hint", "დარეკე ტელეფონიდან 112 და წაუკითხე კოორდინატები");
+      const x = document.createElement("button"); x.type = "button"; x.className = "sos-close"; x.textContent = "✕";
+      x.addEventListener("click", (e) => { e.stopPropagation(); card.remove(); });
+      card.appendChild(x);
+      document.body.appendChild(card);
+    }
+
+    // ---- 51: bad air (Open-Meteo air quality, free): once per 3 h when the European AQI is "poor" or worse ----
+    let airAt = 0, airWarnAt = 0;
+    async function checkAir() {
+      const p = carPos();
+      if (!p || Date.now() - airAt < 60 * 60000 || /[?&]air=0(&|$)/.test(q)) return;
+      airAt = Date.now();
+      try {
+        const r = await fetch("https://air-quality-api.open-meteo.com/v1/air-quality?latitude=" + p.lat.toFixed(2) + "&longitude=" + p.lng.toFixed(2) + "&current=european_aqi,pm2_5,dust");
+        const j = r.ok ? await r.json() : null, c = j && j.current;
+        if (!c || !(c.european_aqi >= 80) || Date.now() - airWarnAt < 3 * 3600e3) return;
+        airWarnAt = Date.now();
+        toast("😷 ჰაერი ცუდია (AQI " + Math.round(c.european_aqi) + (c.dust > 50 ? ", მტვერი" : "") + "): ჩართე ჰაერის რეცირკულაცია", "warning", 7000);
+      } catch (_) {}
+    }
+
+    async function osmNote(reason) {
+      const p = carPos();
+      if (!p || !gpsFresh()) { toast("⚠️ GPS არ არის", "error"); return; }
+      const sl = window.speedLimitEngine;
+      try {
+        const r = await fetch("/api/osm-note", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lat: p.lat, lon: p.lng, reason, shown: sl && sl.currentLimit, road: sl && sl.currentRoadName }) });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok) toast("🗺 OSM-ს შენიშვნა გაეგზავნა: რუკის მოხალისეები შეამოწმებენ", "success", 4000);
+        else toast(j.error === "owner-only" ? "🗺 მხოლოდ მფლობელს შეუძლია" : j.error === "daily-cap" ? "🗺 დღეში 5-ზე მეტი არა" : "⚠️ ვერ გაიგზავნა", "error", 3500);
+      } catch (_) { toast("⚠️ კავშირი არ არის", "error"); }
+    }
+
     function checkHazards() {
       const badge = document.getElementById("hazard-badge");
       if (!badge) return;
@@ -282,6 +420,92 @@
       const h = document.getElementById("input-home-addr"), w = document.getElementById("input-work-addr");
       if (h) h.value = ls("saved_home") || "";
       if (w) w.value = ls("saved_work") || "";
+    }
+
+    // ---- 39: the battery % ages with the trip (no BMS: an estimate) and learns this car's real use from the owner's corrections ----
+    const CAL_KEY = "tesla_nav_cons_factor", AUTO_KEY = "tesla_nav_soc_auto";
+    let autoSetting = false;
+    function hookSoc() {
+      const be = window.batteryEngine;
+      if (!be || be.__calHooked) return !!be;
+      be.__calHooked = true;
+      const orig = be.setSoC.bind(be);
+      be.setSoC = (pct) => {
+        const r = orig(pct);
+        if (!autoSetting) {   // the owner typed it: compare with what the last trip took by our estimate
+          let a = null; try { a = JSON.parse(ls(AUTO_KEY) || "null"); } catch (_) {}
+          ls(AUTO_KEY, null);
+          if (a && Date.now() - a.t < 6 * 3600e3 && a.from - a.to >= 5) {
+            const ratio = Math.max(0.5, Math.min(2, (a.from - be.currentSoC) / (a.from - a.to)));
+            const f = calFactor(), nf = Math.max(0.7, Math.min(1.5, f * 0.7 + f * ratio * 0.3));
+            ls(CAL_KEY, nf.toFixed(3));
+          }
+        }
+        return r;
+      };
+      return true;
+    }
+    function calFactor() { const v = parseFloat(ls(CAL_KEY)); return v >= 0.7 && v <= 1.5 ? v : 1; }
+    window.consumptionCalibration = calFactor;
+    if (!hookSoc()) { let n = 0; const t = setInterval(() => { if (hookSoc() || ++n > 20) clearInterval(t); }, 1000); }
+    function ageSoc(trip) {   // called by the first nav:arrive listener while the trip is still known
+      const be = window.batteryEngine, tl = window.tripLog;
+      if (!be || !trip) return;
+      const km = (tl && tl.cur && tl.cur.distM ? tl.cur.distM : trip.distM || 0) / 1000;
+      if (!(km >= 3)) return;
+      const cfg = be.getModelConfig(), usable = cfg.usableKwh || cfg.batteryKwh;
+      const kwh = km * cfg.consumptionPer100Km / 100 * calFactor();
+      const from = be.currentSoC, to = Math.max(1, Math.round(from - kwh / usable * 100));
+      if (to >= from) return;
+      autoSetting = true; try { be.setSoC(to); } finally { autoSetting = false; }
+      ls(AUTO_KEY, JSON.stringify({ from, to, t: Date.now() }));
+      if (typeof window.updateBatteryChip === "function") window.updateBatteryChip();
+      setTimeout(() => toast("🔋 დაახლოებით " + to + "% დარჩა? თუ სხვაა, შეცვალე ✎ (ასე ვსწავლობ შენი მანქანის ხარჯს)", "info", 8000), 8500);
+    }
+
+    // ---- 40: going to a DC charger (the destination or a stop) in the cold: precondition the battery on the way ----
+    window.addEventListener("nav:start", (e) => {
+      const d = e.detail || {};
+      const wx = window.weatherEngine && window.weatherEngine.cachedData;
+      if (!wx || !(wx.tempExact < 8)) return;
+      const re = window.routingEngine, via = (re && re.activeRoute && re.activeRoute.via) || [];
+      const places = (d.dest ? [d.dest] : []).concat(via.filter((v) => !v.done));
+      const CL = window.ChargerList, list = (window.chargersEngine && window.chargersEngine.chargers) || [];
+      const dc = places.some((p) => list.some((c) => isFinite(c.lat) && distanceM({ lat: c.lat, lng: c.lon }, p) < 80 && (CL ? CL.parsePowerKw(c.power) : 0) >= 40));
+      if (!dc) return;
+      const key = places.map((p) => (+p.lat).toFixed(3) + "," + (+p.lng).toFixed(3)).join(";");
+      if (ls("tesla_nav_precond") === key) return;   // once per charger trip (not again after a reload)
+      ls("tesla_nav_precond", key);
+      toast("❄️ " + Math.round(wx.tempExact) + "°: დამტენამდე ~30 წთ-ით ადრე ჩართე ბატარეის გათბობა (Tesla: დამუხტვა → წინასწარი გათბობა)", "info", 9000);
+    });
+
+    // ---- 43: the "mountain pack": a 20+ km trip started while parked: the limit and traffic-light tiles of its first 30 km now ----
+    window.addEventListener("nav:start", (e) => {
+      const re = window.routingEngine, sl = window.speedLimitEngine, ts = re && re.trafficSignalsEngine;
+      const f = lastFix();
+      if (!re || !re.isNavigating || !re.activeRoute || !(re.activeRoute.distanceMeters >= 20000) || (f && f.spd * 3.6 > 5) || /[?&]pack=0(&|$)/.test(q)) return;
+      const coords = re.activeRoute.coordinates;
+      if (ts && typeof ts.fetchSignalsAlongRoute === "function") ts.fetchSignalsAlongRoute(coords, 30, 60).catch(() => {});
+      if (sl && typeof sl.prefetchRoute === "function") sl.prefetchRoute(coords, 30, 60).then((n) => { if (n > 5) toast("📦 გზის " + n + " მონაკვეთის ლიმიტები შენახულია (მთაში კავშირის გარეშეც)", "info", 3000); }).catch(() => {});
+    });
+
+    // ---- 33: a break after 2 h of driving without a 5-min stop (trip-log.js), with the nearest fast charger; again every hour ----
+    let breakAt = 0, breakTrip = 0;
+    function checkBreak() {
+      const tl = window.tripLog, c = tl && tl.cur;
+      if (!c || !(c.movingMs >= 2 * 3600e3)) return;
+      if (breakTrip === c.start && Date.now() - breakAt < 3600e3) return;
+      breakTrip = c.start; breakAt = Date.now();
+      const h = Math.floor(c.movingMs / 3600e3);
+      let ch = "";
+      const CL = window.ChargerList, p = carPos(), list = window.chargersEngine && window.chargersEngine.chargers;
+      if (CL && p && list) {
+        const r = CL.buildList(list, p, { fastOnly: true, plug: CL.savedPlug ? CL.savedPlug() : "all", max: 1 })[0];
+        if (r && r.km < 40) ch = " · ⚡ " + String(r.st.name || "დამტენი").slice(0, 30) + ", " + CL.formatDistance(r.km);
+      }
+      toast("☕ " + h + " სთ საჭესთან ხარ: დაისვენე" + ch, "warning", 9000);
+      const sp = window.speechAssistant;
+      if (sp && sp.speak) sp.speak("ყურადღება, " + h + " საათია გზაში ხარ. დაისვენე");
     }
 
     // ---- auto night (our look; the Google map follows at its next build: no extra map load) ----
@@ -400,7 +624,7 @@
       // light timers: hazards + glare every 5 s, a fresh hazard list every 3 min while driving, the sun every minute
       setInterval(() => { checkHazards(); checkGlare(); }, 5000);
       setInterval(() => { const f = lastFix(); if (gpsFresh() && f && f.spd > 2 && Date.now() - hazardsAt > 180000) loadHazards(); }, 30000);
-      setInterval(() => autoNight(false), 60000);
+      setInterval(() => { autoNight(false); checkBreak(); checkAir(); }, 60000);
       const save = document.getElementById("modal-save-btn");
       if (save) save.addEventListener("click", () => setTimeout(syncFavs, 1500));
       // the remote-session code of this car, so the paired phone may show home / work (no Upstash write)

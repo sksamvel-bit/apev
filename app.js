@@ -160,7 +160,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.155";
+const APP_VERSION = "3.10.156";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -1059,6 +1059,9 @@ function initSubsystems() {
     }
   };
 
+  routingEngine.onViaDone = () => {   // v3.10.156: a reached stop is not restored after a reload
+    if (routingEngine.activeRoute) saveActiveRouteState(routingEngine.activeRoute.destination, routingEngine.activeRoute.destName);
+  };
   routingEngine.onPositionUpdate = (state) => {
     updateVehicleMarker(state.pos.lat, state.pos.lng, state.heading, state.speed);
 
@@ -1190,6 +1193,35 @@ function initGeolocation() {
   );
 }
 
+// v3.10.156 (32) tunnel mode: navigating on our map and the GPS goes quiet (a tunnel) while driving 20+ km/h: the arrow keeps moving
+// along the route at the last speed, for at most 90 s or 2 km, so turns and the distance count stay right. Ends with the next fix.
+let tunnelRun = null;
+setInterval(() => {
+  try {
+    const re = routingEngine;
+    if (!re || !re.isNavigating || !window.__lastGpsAt || window.__benchActive) { tunnelRun = null; return; }
+    const gap = Date.now() - window.__lastGpsAt;
+    if (gap < 3000) { tunnelRun = null; return; }
+    if (!tunnelRun) {
+      if (!(currentSpeedKmh >= 20) || gap > 10000) return;
+      tunnelRun = { t0: window.__lastGpsAt, kmh: currentSpeedKmh, prog0: re.progressMeters(currentPos) };
+      showToast("🚇 GPS არ არის: ისარი მარშრუტზე ბოლო სიჩქარით მიდის", "info", 3000);
+    }
+    const dt = (Date.now() - tunnelRun.t0) / 1000;
+    if (dt > 90) { window.__tunnel = false; return; }
+    // never past the next maneuver (30 m before it the arrow waits for the GPS: a stop in the tunnel must not skip a turn)
+    const next = re.stepRouteDist && re.stepRouteDist[re.currentStepIndex];
+    let target = tunnelRun.prog0 + Math.min(2000, tunnelRun.kmh / 3.6 * dt);
+    if (isFinite(next) && next > tunnelRun.prog0) target = Math.min(target, next - 30);
+    const pt = re.pointAtDistance(Math.max(tunnelRun.prog0, target));
+    if (!pt) return;
+    window.__tunnel = true;
+    updateVehicleMarker(pt.lat, pt.lng, pt.heading, tunnelRun.kmh, null);
+    re.deadReckoning = true;   // no arrival / stop "reached" from a guessed position
+    try { re.updateVehiclePosition({ lat: pt.lat, lng: pt.lng }, tunnelRun.kmh, pt.heading); } finally { re.deadReckoning = false; }
+  } catch (_) {} finally { if (!tunnelRun) window.__tunnel = false; }
+}, 1000);
+
 async function fetchWeatherForPos(lat, lng) {
   if (!weatherEngine) return;
   const data = await weatherEngine.fetchWeather(lat, lng);
@@ -1198,7 +1230,7 @@ async function fetchWeatherForPos(lat, lng) {
     document.getElementById("weather-temp").textContent = `${data.temp}°C`;
     // v3.10.59: rain / snow within 2 hours, road ice at +3 °C or below (once per episode; the toast shows in Google mode too)
     for (const a of weatherEngine.alertsFor(data)) {
-      showToast((a.kind === "rain" ? "🌧️ " : a.kind === "snow" ? "🌨️ " : "🧊 ") + a.text.replace(/^ყურადღება, /, ""), "info", 6000);
+      showToast(({ rain: "🌧️ ", snow: "🌨️ ", wind: "💨 ", fog: "🌫️ " }[a.kind] || "🧊 ") + a.text.replace(/^ყურადღება, /, ""), "info", 6000);
       if (speechAssistant) speechAssistant.speak(a.text);
     }
   }
@@ -1674,6 +1706,23 @@ async function prepareRoutePreview(destLatLng, destTitle = "დანიშნ�
   }
 }
 
+/** v3.10.156: the previewed destination stays; `stop` (a charger) is added on the way and the card is filled again. */
+async function addStopToPreview(stop) {
+  if (!pendingDestination || !stop || !isFinite(stop.lat)) return false;
+  try {
+    showToast("⚡ გაჩერება ემატება... ⏳", "info", 1500);
+    const route = await routingEngine.calculateRoute(currentPos, pendingDestination.latlng, false, { via: [stop] });
+    if (!route) return false;
+    pendingDestination.via = [stop];
+    fillPreviewCard(route, pendingDestination.title, pendingDestination.address);
+    return true;
+  } catch (err) {
+    showToast("გაჩერება ვერ დაემატა: " + err.message, "error");
+    return false;
+  }
+}
+window.addStopToPreview = addStopToPreview;
+
 /** Fills the route preview card (time, distance, ETA, battery) for the given route. Called again when an alternative is tapped. */
 function fillPreviewCard(route, destTitle, destAddress) {
   const gBtn = document.getElementById("btn-preview-google");
@@ -1701,7 +1750,7 @@ function fillPreviewCard(route, destTitle, destAddress) {
 
   if (route.batteryImpact) {
     if (kwhEl) kwhEl.textContent = `⚡ ~${route.batteryImpact.energyKwh} kWh`;
-    if (arrivalEl) arrivalEl.textContent = `🔋 ჩასვლისას: ~${route.batteryImpact.arrivalSoC}% (შეფასება)`;
+    if (arrivalEl) arrivalEl.textContent = `🔋 ჩასვლისას: ~${route.batteryImpact.arrivalSoC}% (${route.via && route.via.length ? "დატენვის გარეშე" : "შეფასება"})`;
   } else {
     if (kwhEl) kwhEl.textContent = `⚡ ელემენტი: მზადაა`;
     if (arrivalEl) arrivalEl.textContent = `🔋 ჩასვლისას: OK`;
@@ -1739,7 +1788,7 @@ function dismissRoutePreview() {
 }
 
 // Start Navigation (used by auto-resume and direct programmatic invocations)
-async function startNavigation(destLatLng, destName = "დანიშნულების ადგილი", saveState = true) {
+async function startNavigation(destLatLng, destName = "დანიშნულების ადგილი", saveState = true, via = []) {
   try {
     const searchDropdown = document.getElementById("search-results");
     if (searchDropdown) searchDropdown.classList.remove("show");
@@ -1747,7 +1796,7 @@ async function startNavigation(destLatLng, destName = "დანიშნულ�
     const previewCard = document.getElementById("route-preview-card");
     if (previewCard) previewCard.classList.remove("active");
 
-    await routingEngine.calculateRoute(currentPos, destLatLng, true);
+    await routingEngine.calculateRoute(currentPos, destLatLng, true, via && via.length ? { via } : {});
     setFollowCarMode(true);
 
     if (saveState) {
@@ -1765,6 +1814,8 @@ function saveActiveRouteState(destLatLng, destName) {
       dest: { lat: destLatLng.lat, lng: destLatLng.lng },
       destName: destName || "დანიშნულების ადგილი",
       stepIndex: routingEngine ? routingEngine.currentStepIndex : 0,
+      // v3.10.156: stops on the way not reached yet survive the reload (shift into R)
+      via: routingEngine && routingEngine.activeRoute && Array.isArray(routingEngine.activeRoute.via) ? routingEngine.activeRoute.via.filter((v) => !v.done).map((v) => ({ lat: v.lat, lng: v.lng, name: v.name })) : [],
       timestamp: Date.now()
     };
     localStorage.setItem("tesla_nav_active_route", JSON.stringify(state));
@@ -1791,7 +1842,7 @@ function restoreActiveRouteState() {
       const tryResume = async () => {
         if (window.hasRealFix) {
           showToast(`🔄 მარშრუტი აღდგა: ${state.destName}`, "success", 4500);
-          await startNavigation(state.dest, state.destName, false); // step is recomputed from progress
+          await startNavigation(state.dest, state.destName, false, Array.isArray(state.via) ? state.via : []); // step is recomputed from progress
           return;
         }
         if (Date.now() - started > 10000) {
@@ -2004,8 +2055,18 @@ async function runSuggest(query) {
     if (currentPos && isFinite(currentPos.lat)) url += `&lat=${currentPos.lat.toFixed(3)}&lon=${currentPos.lng.toFixed(3)}`;
     const res = await fetch(url);
     if (!res.ok) return;
-    const rows = await res.json();
+    let rows = await res.json();
     if (token !== onlineSearchToken || !Array.isArray(rows)) return;
+    // v3.10.156: Georgian typed in Latin ("rustavelis"): the same Photon search once more in Georgian letters, merged under
+    const ka = window.SearchUtil.latinToGeorgian && window.SearchUtil.latinToGeorgian(query);
+    if (ka && ka.length >= 3) {
+      try {
+        const r2 = await fetch(url.replace(`q=${encodeURIComponent(query)}`, `q=${encodeURIComponent(ka)}`));
+        const more = r2.ok ? await r2.json() : [];
+        if (token !== onlineSearchToken) return;
+        if (Array.isArray(more)) rows = window.SearchUtil.mergeResults(rows, more);
+      } catch (_) {}
+    }
     lastSuggest = { query, results: rows };
     renderSuggestions(query, { suggest: rows });
   } catch (_) { /* typing must never show an error: Enter still searches */ }
@@ -2018,8 +2079,17 @@ async function runOnlineSearch(query) {
     let url = `/api/search?q=${encodeURIComponent(query)}`;
     if (currentPos && isFinite(currentPos.lat)) url += `&lat=${currentPos.lat.toFixed(3)}&lon=${currentPos.lng.toFixed(3)}`;
     const res = await fetch(url);
-    const data = await res.json();
+    let data = await res.json();
     if (token !== onlineSearchToken) return;   // a newer query / typing replaced this one
+    // v3.10.156: nothing for a Latin-typed Georgian name: once more in Georgian letters
+    const ka = window.SearchUtil.latinToGeorgian && window.SearchUtil.latinToGeorgian(query);
+    if ((!Array.isArray(data) || !data.length) && ka && ka.length >= 3) {
+      try {
+        const r2 = await fetch(url.replace(`q=${encodeURIComponent(query)}`, `q=${encodeURIComponent(ka)}`));
+        if (r2.ok) data = await r2.json();
+      } catch (_) {}
+      if (token !== onlineSearchToken) return;
+    }
     const nominatim = window.SearchUtil.sortByDistance(Array.isArray(data) ? data : [], currentPos);
     const photon = lastSuggest.query === query ? lastSuggest.results : [];
     renderSuggestions(query, { results: window.SearchUtil.mergeResults(nominatim, photon) });
@@ -2078,7 +2148,8 @@ function renderSuggestions(query, online) {
   if (online && online.results) {
     for (const r of online.results) {
       const title = window.SearchUtil.resultTitle(r, query);
-      container.appendChild(searchRow("📍", title, r.display_name, r.km, () => pick(title, r.display_name, parseFloat(r.lat), parseFloat(r.lon))));
+      // v3.10.156 (49): Nominatim's opening_hours (extratags) for the preview: "open / closed when you arrive"
+      container.appendChild(searchRow("📍", title, r.display_name, r.km, () => { window.__destHours = r.extratags && r.extratags.opening_hours ? { lat: parseFloat(r.lat), lng: parseFloat(r.lon), oh: String(r.extratags.opening_hours).slice(0, 200) } : null; pick(title, r.display_name, parseFloat(r.lat), parseFloat(r.lon)); }));
     }
     if (!online.results.length) container.appendChild(searchRow("🔍", "ვერაფერი მოიძებნა", "სცადეთ სხვა სიტყვა", null, () => {}));
   } else if (online && online.loading) {
@@ -2329,9 +2400,19 @@ function initEventListeners() {
   }
 
   const btnVoice = document.getElementById("btn-toggle-voice");
+  // v3.10.156: three states, one tap each: 🔊 everything -> ⚠️ only safety warnings -> 🔇 silent (kept on this device)
+  const VOICE_TIP = { all: "ხმა: ყველაფერი", alerts: "ხმა: მხოლოდ გაფრთხილებები", mute: "ხმა: გამორთულია" };
+  const paintVoice = (m) => {
+    btnVoice.classList.toggle("active", m !== "mute");
+    btnVoice.classList.toggle("voice-alerts", m === "alerts");
+    btnVoice.title = VOICE_TIP[m];
+  };
+  try { const m0 = localStorage.getItem("tesla_nav_voice"); if (m0 === "alerts" || m0 === "mute") paintVoice(speechAssistant.setVoiceMode(m0)); } catch (_) {}
   btnVoice.addEventListener("click", () => {
-    const muted = speechAssistant.toggleMute();
-    btnVoice.classList.toggle("active", !muted);
+    const m = speechAssistant.setVoiceMode({ all: "alerts", alerts: "mute", mute: "all" }[speechAssistant.voiceMode()]);
+    paintVoice(m);
+    try { localStorage.setItem("tesla_nav_voice", m); } catch (_) {}
+    showToast(m === "all" ? "🔊 ხმა: ყველაფერი" : m === "alerts" ? "⚠️ ხმა: მხოლოდ გაფრთხილებები" : "🔇 ხმა გამორთულია", "info", 1800);
   });
 
   document.getElementById("btn-cancel-route").addEventListener("click", cancelNavigation);
@@ -2414,6 +2495,9 @@ function initEventListeners() {
 
     const socVal = parseInt(document.getElementById("input-initial-soc").value, 10);
     if (!isNaN(socVal)) batteryEngine.setSoC(socVal);
+    // v3.10.156 (37): home electricity price for the trip cost (₾/kWh, empty = not shown)
+    const hp = parseFloat(String((document.getElementById("input-home-price") || {}).value || "").replace(",", "."));
+    try { if (hp > 0 && hp < 2) localStorage.setItem("tesla_nav_home_price", String(hp)); else localStorage.removeItem("tesla_nav_home_price"); } catch (_) {}
 
     // v3.10.77: which map opens with the app (gmap.js reads it on the next start)
     const mm = document.getElementById("input-main-map");
@@ -2441,6 +2525,7 @@ function initEventListeners() {
   document.getElementById("input-work-addr").value = localStorage.getItem("saved_work") || "";
   if (selectTeslaModel) selectTeslaModel.value = batteryEngine.modelKey;
   document.getElementById("input-initial-soc").value = batteryEngine.currentSoC;
+  { const hpEl = document.getElementById("input-home-price"); if (hpEl) hpEl.value = localStorage.getItem("tesla_nav_home_price") || ""; }
 
   // Remote Phone Companion Modal & Pairing Setup
   const remoteModal = document.getElementById("remote-modal");
@@ -2565,6 +2650,7 @@ function initCamReport() {
 
 /** v3.10.137 (perf audit Q6): qrcode.min.js on demand (still precached by the service worker for offline use). */
 let qrLibLoading = null;
+window.loadQrLib = () => loadQrLib();   // v3.10.156: drive-extras.js (walking QR)
 function loadQrLib() {
   if (window.QRCode) return Promise.resolve();
   return qrLibLoading || (qrLibLoading = new Promise((resolve, reject) => {
@@ -2819,6 +2905,7 @@ function initRemoteSession() {
 
   // ---- v3.10.154 one-tap diagnostics: the HUD text (measured over 2 s, so fps is real), the last JS errors, the last rotation
   // test and the full test table go to /api/diag; the owner reads them in the devices panel (no more HUD photos). ----
+  if (!window.__keyLog) { window.__keyLog = []; window.addEventListener("keydown", (e) => { if (e.key && e.key.length === 1) return; /* typed text never */ const k = e.code || e.key || String(e.keyCode); if (!window.__keyLog.includes(k)) { window.__keyLog.push(k); if (window.__keyLog.length > 12) window.__keyLog.shift(); } }, { passive: true }); }
   async function collectDiagnostics() {
     gUsageAt = 0; fetchGoogleUsage();
     const st = {};
@@ -2833,6 +2920,8 @@ function initRemoteSession() {
       "🩺 v" + APP_VERSION + "  " + new Date().toLocaleString() + "  uptime " + Math.round(performance.now() / 1000) + "s",
       "map: " + (window.GMapMode && window.GMapMode.isOpen() ? "Google " + (window.GMapMode.isVector() ? "3D/vector" : "classic") : "ours") + "  lite " + (PERF.lite ? "yes" : "no") + "  hw " + (localStorage.getItem("tesla_nav_hw") || "?") + "  liteAuto " + (localStorage.getItem("teslaLiteAuto") === "1" ? "yes" : "no"),
       "WebGL: " + gpuName(),
+      // v3.10.156 (44): does the car's steering-wheel scroll wheel reach the page? (gamepads / keys seen since the start)
+      "input: gamepads " + (navigator.getGamepads ? Array.from(navigator.getGamepads() || []).filter(Boolean).map((g) => g.id.slice(0, 40)).join(", ") || "0" : "n/a") + "  keys " + ((window.__keyLog || []).join(" ") || "-"),
       "ua: " + navigator.userAgent.slice(0, 160),
       "", ...lines, "",
       "errors (" + errs.length + "):", ...(errs.length ? errs : ["-"]),

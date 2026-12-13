@@ -1026,7 +1026,7 @@ function searchNominatimProxy(query, bias) {
     lastNominatimRequestTime = now + waitMs;
 
     setTimeout(() => {
-      const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&countrycodes=ge,am,tr,az&limit=6&addressdetails=1&accept-language=ka,en${bias ? `&viewbox=${(bias.lon - 0.5).toFixed(3)},${(bias.lat + 0.4).toFixed(3)},${(bias.lon + 0.5).toFixed(3)},${(bias.lat - 0.4).toFixed(3)}` : ''}`;   // viewbox = soft bias (not bounded) towards the car
+      const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&countrycodes=ge,am,tr,az&limit=6&addressdetails=1&extratags=1&accept-language=ka,en${bias ? `&viewbox=${(bias.lon - 0.5).toFixed(3)},${(bias.lat + 0.4).toFixed(3)},${(bias.lon + 0.5).toFixed(3)},${(bias.lat - 0.4).toFixed(3)}` : ''}`;   // viewbox = soft bias (not bounded) towards the car
       const req = https.get(url, {
         headers: {
           'User-Agent': 'TeslaNav/3.9 (+https://apev.onrender.com; automotive navigation client)'
@@ -1220,7 +1220,7 @@ const CSP_REPORT_ONLY = [
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "img-src 'self' data: blob: https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.ggpht.com https://tiles.openfreemap.org https://tile.openstreetmap.org https://server.arcgisonline.com https://*.basemaps.cartocdn.com https://api.tomtom.com",
   "font-src 'self' data: https://fonts.gstatic.com",
-  "connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.google.com https://router.project-osrm.org https://routing.openstreetmap.de https://tiles.openfreemap.org https://tile.openstreetmap.org https://server.arcgisonline.com https://*.basemaps.cartocdn.com https://overpass-api.de https://overpass.private.coffee https://maps.mail.ru https://api.open-meteo.com https://api.tomtom.com data: blob:",
+  "connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.google.com https://router.project-osrm.org https://routing.openstreetmap.de https://tiles.openfreemap.org https://tile.openstreetmap.org https://server.arcgisonline.com https://*.basemaps.cartocdn.com https://overpass-api.de https://overpass.private.coffee https://maps.mail.ru https://api.open-meteo.com https://air-quality-api.open-meteo.com https://api.tomtom.com data: blob:",
   "worker-src 'self' blob:",
   "child-src 'self' blob:",
   "media-src 'self' data: blob:",
@@ -1350,6 +1350,54 @@ function pruneHazards(now) { hazards.list = hazards.list.filter((h) => h.exp > n
 function saveHazards() {
   if (HAZARD_STORE) return HAZARD_STORE.save(hazards).catch(() => false);
   try { fs.writeFileSync(HAZARD_FILE, JSON.stringify(hazards)); } catch (_) { return Promise.resolve(false); }
+  return Promise.resolve(true);
+}
+
+/** v3.10.156 (50): OSM note text from a fixed list of reasons (English for the mappers, Georgian in brackets). */
+const OSM_NOTE_REASONS = {
+  limit: 'The speed limit here seems wrong (გზის ლიმიტი არასწორია)',
+  closed: 'This road seems closed or does not exist (გზა დაკეტილია / არ არსებობს)',
+  turn: 'A turn here seems not allowed / missing (მოხვევა არასწორია)',
+  name: 'The street name or address seems wrong (სახელი / მისამართი არასწორია)'
+};
+const osmNotes = { day: '', n: 0 };
+function buildOsmNote(p) {
+  const lat = Number(p.lat), lon = Number(p.lon);
+  if (!(lat >= 36 && lat <= 46 && lon >= 26 && lon <= 51) || !OSM_NOTE_REASONS[p.reason]) return null;
+  let extra = '';
+  if (p.reason === 'limit' && Number(p.shown) > 0 && Number(p.shown) <= 140) extra = ' The app showed ' + Math.round(Number(p.shown)) + ' km/h.';
+  if (typeof p.road === 'string' && p.road.trim()) extra += ' Road: ' + p.road.replace(/[^\p{L}\p{N} .,'()\-]/gu, '').slice(0, 60) + '.';
+  return { lat, lon, text: OSM_NOTE_REASONS[p.reason] + '.' + extra + ' Reported from a car while driving, please check on the ground or imagery. #apev' };
+}
+
+/**
+ * v3.10.156 (42): "this charger worked / did not" with a date (not live status: there is no data for that). Signed-in devices only;
+ * the owner's reports count as confirmed, a guest's are shown as a guest's. Last 5 per station, 400 stations at most. Upstash
+ * <UPSTASH_REDIS_KEY>_chreports under the shared daily write cap; 20 a day per IP. A failed read never becomes an empty map.
+ */
+const CHREP_STORE = quotaAdapter
+  ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_chreports', timeoutMs: 6000 })
+  : null;
+const CHREP_FILE = path.join(process.env.DATA_DIR || PUBLIC_DIR, 'charger-reports.json');
+const CHREP_KEY_RE = /^-?\d{1,3}\.\d{4},-?\d{1,3}\.\d{4}$/;   // the charger key the page uses: "lat,lon" to 4 decimals
+let chReports = null, chReportsLoading = null;
+const chReportHits = new Map();
+function loadChReports() {
+  if (chReports) return Promise.resolve(chReports);
+  if (!chReportsLoading) {
+    chReportsLoading = (async () => {
+      let v = null;
+      if (CHREP_STORE) v = await CHREP_STORE.load();
+      else { try { v = JSON.parse(fs.readFileSync(CHREP_FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+      chReports = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+      return chReports;
+    })().finally(() => { chReportsLoading = null; });
+  }
+  return chReportsLoading;
+}
+function saveChReports() {
+  if (CHREP_STORE) return CHREP_STORE.save(chReports).catch(() => false);
+  try { fs.writeFileSync(CHREP_FILE, JSON.stringify(chReports)); } catch (_) { return Promise.resolve(false); }
   return Promise.resolve(true);
 }
 
@@ -2132,6 +2180,73 @@ const server = http.createServer((req, res) => {
           hazards.list.push(h);
         }
         return saveHazards().then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, { ok: true, hazard: h, list: hazards.list }));
+      }, () => send(503, { error: 'store-unavailable' }));
+    });
+    return;
+  }
+
+  // v3.10.156 (50): POST /api/osm-note { lat, lon, reason, extra } -> a public OpenStreetMap note (anonymous, as OSM allows), so mappers
+  // fix the map at the source. The owner's PIN only, 5 a day; the text is built here from a fixed list (no free text from the page).
+  if (pathname === '/api/osm-note') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    if (RAW_PINS.length && accountKey(req) !== 'master') return send(403, { error: 'owner-only' });
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 512) req.destroy(); });
+    req.on('end', () => {
+      let p = null;
+      try { p = JSON.parse(body || '{}'); } catch (_) {}
+      const note = p && buildOsmNote(p);
+      if (!note) return send(400, { error: 'bad' });
+      const day = new Date().toISOString().slice(0, 10);
+      if (osmNotes.day !== day) { osmNotes.day = day; osmNotes.n = 0; }
+      if (osmNotes.n >= 5) return send(429, { error: 'daily-cap' });
+      osmNotes.n++;
+      const form = 'lat=' + note.lat.toFixed(6) + '&lon=' + note.lon.toFixed(6) + '&text=' + encodeURIComponent(note.text);
+      const r2 = https.request({ host: 'api.openstreetmap.org', path: '/api/0.6/notes.json', method: 'POST', timeout: 10000,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(form), 'User-Agent': 'TeslaNav/3.10 (+https://apev.onrender.com; automotive navigation client)' } }, (rs) => {
+        let d = ''; rs.setEncoding('utf8'); rs.on('data', (c) => { if (d.length < 20000) d += c; });
+        rs.on('end', () => {
+          let id = null; try { id = JSON.parse(d).properties.id; } catch (_) {}
+          if (rs.statusCode >= 200 && rs.statusCode < 300) send(200, { ok: true, id, url: id ? 'https://www.openstreetmap.org/note/' + id : null });
+          else send(502, { error: 'osm-' + rs.statusCode });
+        });
+      });
+      r2.on('error', () => send(502, { error: 'osm-unreachable' }));
+      r2.on('timeout', () => { r2.destroy(); });
+      r2.end(form);
+    });
+    return;
+  }
+
+  // v3.10.156 (42): GET /api/charger-reports -> { key: [{ t, ok, guest? }] }; POST /api/charger-report { key, ok }
+  if (pathname === '/api/charger-reports' || pathname === '/api/charger-report') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (pathname === '/api/charger-reports') return loadChReports().then(() => send(200, chReports), () => send(200, {}));
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 256) req.destroy(); });
+    req.on('end', () => {
+      let p = null;
+      try { p = JSON.parse(body || '{}'); } catch (_) {}
+      const key = p && String(p.key || '');
+      if (!p || !CHREP_KEY_RE.test(key) || typeof p.ok !== 'boolean') return send(400, { error: 'bad' });
+      const ip = clientIp(req), day = new Date().toISOString().slice(0, 10);
+      if (chReportHits.size > 5000) chReportHits.clear();
+      const hh = chReportHits.get(ip);
+      if (hh && hh.day === day && hh.n >= 20) return send(429, { error: 'too-many' });
+      if (!hh || hh.day !== day) chReportHits.set(ip, { day, n: 1 }); else hh.n++;
+      loadChReports().then(() => {
+        if (!chReports[key] && Object.keys(chReports).length >= 400) return send(429, { error: 'full' });
+        if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
+        const guest = accountKey(req) !== 'master' && accountKey(req) !== 'open';
+        const list = (chReports[key] || []).concat([guest ? { t: Date.now(), ok: p.ok, guest: true } : { t: Date.now(), ok: p.ok }]).slice(-5);
+        chReports[key] = list;
+        return saveChReports().then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, { key, list }));
       }, () => send(503, { error: 'store-unavailable' }));
     });
     return;

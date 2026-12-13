@@ -135,8 +135,11 @@ class RoutingEngine {
     }
 
     // Alternatives only for a preview (not while driving / rerouting: those must be fast and unambiguous)
-    const wantAlt = !autoStart && opts.alternatives !== false;
-    const query = `${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson&steps=true&alternatives=${wantAlt ? "true" : "false"}`;
+    // v3.10.156: stops on the way (a charger): [{ lat, lng, name }]; OSRM gives no alternatives for more than two points
+    const via = Array.isArray(opts.via) ? opts.via.map((v) => Object.assign(this.parseCoord(v) || {}, { name: v.name || "" })).filter((v) => isFinite(v.lat)).slice(0, 3) : [];
+    opts.via = via;
+    const wantAlt = !autoStart && opts.alternatives !== false && !via.length;
+    const query = RoutingEngine.osrmQuery(start, end, wantAlt, opts.heading, via);
 
     const routingServers = [
       "https://router.project-osrm.org/route/v1/driving/",
@@ -150,11 +153,18 @@ class RoutingEngine {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 9000); // 9 s timeout
       try {
-        const response = await fetch(server + query, { signal: ctrl.signal });
+        let response = await fetch(server + query, { signal: ctrl.signal });
+        // v3.10.156: OSRM answers 400 (NoSegment / NoRoute) when no road leaves in the car's heading: once more without it
+        if (!response.ok && opts.heading != null) response = await fetch(server + RoutingEngine.osrmQuery(start, end, wantAlt, null, via), { signal: ctrl.signal });
         if (!response.ok) {
           throw new Error(`Routing server (${new URL(server).hostname}) returned HTTP ${response.status}`);
         }
-        const resJson = await response.json();
+        let resJson = await response.json();
+        // v3.10.156: a heading-bound reroute that finds no road in that direction (GPS heading off) -> once more without it
+        if ((!resJson || !resJson.routes || !resJson.routes.length) && opts.heading != null) {
+          const r2 = await fetch(server + RoutingEngine.osrmQuery(start, end, wantAlt, null, via), { signal: ctrl.signal });
+          resJson = r2.ok ? await r2.json() : null;
+        }
         if (resJson && resJson.routes && resJson.routes.length > 0) {
           data = resJson;
           break; // Succeeded!
@@ -196,7 +206,8 @@ class RoutingEngine {
       distanceMeters: route.distance,
       durationSeconds: route.duration,
       coordinates: latlngs,
-      rawSteps: route.legs && route.legs[0] ? route.legs[0].steps : [],
+      rawSteps: RoutingEngine.joinLegs(route.legs),
+      via: (opts && opts.via) || [],
       trafficDelayMin: trafficDelayMin,
       batteryImpact: batteryImpact,
       destination: end,
@@ -226,8 +237,8 @@ class RoutingEngine {
     }
 
     // Parse Turn-by-Turn Steps
-    if (route.legs && route.legs[0] && route.legs[0].steps) {
-      this.parseSteps(route.legs[0].steps, latlngs);
+    if (route.legs && route.legs.length) {
+      this.parseSteps(RoutingEngine.joinLegs(route.legs), latlngs);
     }
 
     // Initial Summary update
@@ -344,6 +355,9 @@ class RoutingEngine {
       if (type === "depart") {
         instruction = "დაიწყეთ მოძრაობა";
         icon = "straight";
+      } else if (type === "arrive" && step._stop) {
+        instruction = "გაჩერება";   // v3.10.156: a stop on the way (no recorded clip: shown, the chime plays)
+        icon = "arrive";
       } else if (type === "arrive") {
         instruction = "მიხვედით დანიშნულების ადგილზე";
         icon = "arrive";
@@ -371,9 +385,17 @@ class RoutingEngine {
         durationSec: Math.round(step.duration || 0),
         location: loc,
         icon: icon,
+        exit: (type === "roundabout" || type === "rotary") && maneuver.exit > 0 ? maneuver.exit : null,   // v3.10.156
+        side: type === "arrive" ? RoutingEngine.destSide(modifier) : null,
+        stop: !!step._stop,   // v3.10.156: which side of the street the destination is
         lanes: RoutingEngine.laneArrows(step.intersections && step.intersections[0] && step.intersections[0].lanes)   // v3.10.155
       });
     });
+    // v3.10.156: two maneuvers close together: "then left" on the first one (shown, not spoken: there is no recorded clip)
+    for (let k = 0; k < this.steps.length - 1; k++) {
+      const nx = this.steps[k + 1];
+      if (this.steps[k].distanceMeters < 150 && /turn-left|turn-right|slight/.test(nx.icon || "")) this.steps[k].then = /left/.test(nx.icon) ? "მარცხნივ" : "მარჯვნივ";
+    }
 
     // Cumulative distance along the route polyline + position of every maneuver ON the route
     const cum = [0];
@@ -398,6 +420,67 @@ class RoutingEngine {
     this.currentStepIndex = 0;
     this.isNavigating = false;
     this.announced = new Set();
+    // v3.10.156 (30): sharp curves of the route, once per route (not at the junctions: those are the turns)
+    try { this.curves = RoutingEngine.sharpCurves(allLatlngs, cum, this.stepRouteDist); } catch (_) { this.curves = []; }
+    this.curveWarned = new Set();
+  }
+
+  /**
+   * v3.10.156: sharp bends along the polyline: the route sampled every 20 m, the direction change over 40 m on each side gives the
+   * radius (r = 40 m / angle). Bends tighter than ~120 m whose safe speed √(3 m/s² · r) is 60 km/h or less, 50 m+ away from a
+   * maneuver: [{ atM, r, vKmh }] (atM = distance along the route of the tightest point).
+   */
+  static sharpCurves(latlngs, cum, avoidAt) {
+    if (!latlngs || latlngs.length < 3) return [];
+    const total = cum[cum.length - 1], STEP = 20, pts = [];
+    let k = 0;
+    for (let d = 0; d <= total && pts.length < 20000; d += STEP) {
+      while (k < cum.length - 2 && cum[k + 1] < d) k++;
+      const seg = cum[k + 1] - cum[k], f = seg > 0 ? Math.min(1, (d - cum[k]) / seg) : 0;
+      pts.push([latlngs[k][0] + f * (latlngs[k + 1][0] - latlngs[k][0]), latlngs[k][1] + f * (latlngs[k + 1][1] - latlngs[k][1])]);
+    }
+    const brg = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r), x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r); return Math.atan2(y, x); };
+    const out = [];
+    let cur = null;
+    for (let i = 2; i < pts.length - 2; i++) {
+      let dth = Math.abs(brg(pts[i], pts[i + 2]) - brg(pts[i - 2], pts[i]));
+      if (dth > Math.PI) dth = 2 * Math.PI - dth;
+      const r = dth > 0.01 ? 40 / dth : Infinity, atM = i * STEP;
+      if (r < 120 && !(avoidAt || []).some((m) => Math.abs(m - atM) < 50)) {
+        if (cur && atM - cur.end <= 40) { cur.end = atM; if (r < cur.r) { cur.r = r; cur.atM = atM; } }
+        else { if (cur) out.push(cur); cur = { atM, end: atM, r }; }
+      }
+    }
+    if (cur) out.push(cur);
+    return out.map((c) => ({ atM: c.atM, r: Math.round(c.r), vKmh: Math.round(Math.sqrt(3 * c.r) * 3.6) })).filter((c) => c.vKmh <= 60);
+  }
+
+  /** v3.10.156 (32): the point `m` metres along the active route, with the route's direction there: { lat, lng, heading } or null. */
+  pointAtDistance(m) {
+    const coords = this.activeRoute && this.activeRoute.coordinates, cum = this.cumDist;
+    if (!coords || !cum || cum.length < 2) return null;
+    m = Math.max(0, Math.min(cum[cum.length - 1], m));
+    let k = 0;
+    while (k < cum.length - 2 && cum[k + 1] < m) k++;
+    const seg = cum[k + 1] - cum[k], f = seg > 0 ? (m - cum[k]) / seg : 0, a = coords[k], b = coords[k + 1];
+    const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r), x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r);
+    return { lat: a[0] + f * (b[0] - a[0]), lng: a[1] + f * (b[1] - a[1]), heading: (Math.atan2(y, x) / r + 360) % 360 };
+  }
+
+  /** v3.10.156: a sharp curve 80-350 m ahead and the car 15+ km/h too fast for it: one warning per curve. */
+  checkCurve(progress, speedKmh) {
+    for (const c of this.curves || []) {
+      const ahead = c.atM - progress;
+      if (ahead < 80) continue;
+      if (ahead > 350) break;
+      if (speedKmh > c.vKmh + 15 && !this.curveWarned.has(c.atM)) {
+        this.curveWarned.add(c.atM);
+        if (typeof window !== "undefined" && window.showToast) window.showToast("↩️ მკვეთრი მოსახვევი " + Math.round(ahead / 10) * 10 + " მ-ში: ~" + c.vKmh + " კმ/სთ", "warning", 4000);
+        this.say("ყურადღება, მკვეთრი მოსახვევი");
+        return c;
+      }
+    }
+    return null;
   }
 
   // Distance travelled along the route (projection onto the current segment)
@@ -459,7 +542,7 @@ class RoutingEngine {
     const wasNav = this.isNavigating;
     this.isNavigating = true;
     const ar = this.activeRoute;
-    if (!wasNav && !this.isRerouting && !this._navQuiet && ar) this.emitNav("start", { dest: ar.destination ? { lat: ar.destination.lat, lng: ar.destination.lng, name: ar.destName } : null, durSec: ar.durationSeconds || null });
+    if (!wasNav && !this.isRerouting && !this._navQuiet && ar) this.emitNav("start", { dest: ar.destination ? { lat: ar.destination.lat, lng: ar.destination.lng, name: ar.destName } : null, durSec: ar.durationSeconds || null, distM: ar.distanceMeters || null });
     this.announced = new Set();
     if (this.steps.length > 0) {
       this.updateManeuverHUD(this.steps[this.currentStepIndex], this.steps[this.currentStepIndex].distanceMeters);
@@ -555,16 +638,26 @@ class RoutingEngine {
     if (!step) return null;
     const distToManeuver = Math.max(0, Math.round(this.stepRouteDist[idx] - progress));
 
+    // v3.10.156: a stop on the way counts as reached within 120 m (a later reroute no longer goes back to it)
+    const via = this.activeRoute.via;
+    if (via && via.length && !this.deadReckoning) for (const v of via) if (!v.done && this.haversineMeters(currentLatLng.lat, currentLatLng.lng, v.lat, v.lng) < 120) {
+      v.done = true;
+      if (typeof window !== "undefined" && window.showToast) window.showToast("⚡ გაჩერება: " + (v.name || "მიხვედით"), "success", 5000);
+      if (typeof this.onViaDone === "function") this.onViaDone();
+    }
+
     // Arrival (fires once)
     const totalLen = this.cumDist[this.cumDist.length - 1];
-    if (!this.arrivalFired && idx >= this.steps.length - 1 && totalLen - progress < 40) {
+    if (!this.arrivalFired && !this.deadReckoning && idx >= this.steps.length - 1 && totalLen - progress < 40) {
       this.arrivalFired = true;
-      this.emitNav("arrive", { pos: currentLatLng });
+      const last = this.steps[this.steps.length - 1];
+      this.emitNav("arrive", { pos: currentLatLng, side: last && last.side });
       if (this.onArrival) this.onArrival();
     }
 
     this.updateManeuverHUD(step, distToManeuver);
     this.announceApproach(step, idx, distToManeuver, speedKmh);
+    try { this.checkCurve(progress, speedKmh); } catch (_) {}   // v3.10.156
 
     // Check upcoming traffic signal
     let upcomingSignal = null;
@@ -605,7 +698,10 @@ class RoutingEngine {
     try {
       dest.name = destName;
       this._navQuiet = true;   // clearRoute() inside resets isRerouting; this keeps the trip events quiet until the new route runs
-      try { await this.calculateRoute(currentLatLng, dest, true, { fit: false, silent: true }); } finally { this._navQuiet = false; }
+      const cf = typeof window !== "undefined" ? window.__carFix : null;   // heading only when moving (a parked GPS heading is noise)
+      const heading = cf && typeof cf.headingDeg === "number" && isFinite(cf.headingDeg) && cf.speedMs > 3 ? cf.headingDeg : null;
+      const via = ((this.activeRoute && this.activeRoute.via) || []).filter((v) => !v.done);   // stops not reached yet stay
+      try { await this.calculateRoute(currentLatLng, dest, true, { fit: false, silent: true, heading, via }); } finally { this._navQuiet = false; }
       this.emitNav("reroute", { from: currentLatLng, durSec: this.activeRoute && this.activeRoute.durationSeconds });
     } catch (err) {
       console.warn("Auto-reroute failed (old route kept):", err);
@@ -649,6 +745,49 @@ class RoutingEngine {
    * v3.10.155: OSRM lanes ([{ indications: ["left","straight"], valid }]) -> [{ arrow, recommended }] for the HUD, or [] when there is
    * nothing to choose (fewer than 2 lanes, or every lane is fine / none is). valid = a lane that takes the route's turn.
    */
+  /**
+   * v3.10.156: the OSRM query. heading (deg, while driving): the route must leave in the car's direction (bearings ±45°) and not
+   * start with a U-turn (continue_straight), so a reroute no longer says "turn around" on a road where the car can just go on.
+   */
+  static osrmQuery(start, end, wantAlt, heading, via) {
+    const pts = [start].concat(via || [], [end]);
+    let q = pts.map((p) => `${p.lng},${p.lat}`).join(";") + `?overview=full&geometries=geojson&steps=true&alternatives=${wantAlt ? "true" : "false"}`;
+    if (heading != null && isFinite(heading)) q += `&bearings=${Math.round(((heading % 360) + 360) % 360)},45${";".repeat(pts.length - 1)}&continue_straight=true`;
+    return q;
+  }
+
+  /** v3.10.156: the steps of every leg as one list: a stop's "arrive" says "stop", the next leg's "depart" is dropped. */
+  static joinLegs(legs) {
+    const out = [];
+    (legs || []).forEach((leg, li) => {
+      const last = li === legs.length - 1;
+      for (const st of (leg && leg.steps) || []) {
+        const t = st.maneuver && st.maneuver.type;
+        if (li > 0 && t === "depart") continue;
+        out.push(!last && t === "arrive" ? Object.assign({}, st, { _stop: true }) : st);
+      }
+    });
+    return out;
+  }
+
+  /** v3.10.156: the HUD's second line: destination side, roundabout exit number, "then left", else the street name. */
+  static hudStreet(step) {
+    if (step.stop) return "⚡ გაჩერება" + (step.side ? (step.side === "left" ? " მარცხნივ" : " მარჯვნივ") : "") + " · " + step.streetName;
+    if (step.side) return step.side === "left" ? "📍 დანიშნულება მარცხენა მხარესაა" : "📍 დანიშნულება მარჯვენა მხარესაა";
+    const bits = [];
+    if (step.atSignal) bits.push("🚦 შუქნიშანზე");
+    if (step.exit) bits.push((step.exit === 1 ? "1-ლი" : "მე-" + step.exit) + " გასასვლელი");
+    bits.push(step.streetName);
+    if (step.then) bits.push("↳ შემდეგ " + step.then);
+    return bits.join(" · ");
+  }
+
+  /** v3.10.156: OSRM arrive modifier -> "left" | "right" | null (straight / unknown: nothing said). */
+  static destSide(modifier) {
+    const m = String(modifier || "");
+    return /left/.test(m) ? "left" : /right/.test(m) ? "right" : null;
+  }
+
   static laneArrows(lanes) {
     if (!Array.isArray(lanes) || lanes.length < 2 || lanes.length > 8) return [];
     const valid = lanes.filter((l) => l && l.valid).length;
@@ -661,6 +800,12 @@ class RoutingEngine {
   }
 
   updateManeuverHUD(step, distMeters) {
+    // v3.10.156 (31): a turn at a traffic light says so ("🚦 შუქნიშანზე"), from the light tiles already loaded
+    if (step && step.atSignal !== true && distMeters < 400 && /turn|slight/.test(step.icon || "") && this.trafficSignalsEngine &&
+        typeof this.trafficSignalsEngine.signalNear === "function" && Date.now() - (step._sigAt || 0) > 3000) {
+      step._sigAt = Date.now();
+      try { step.atSignal = this.trafficSignalsEngine.signalNear(step.location[0], step.location[1], 30); } catch (_) {}
+    }
     if (this.onManeuverUpdate && step) {
       let formattedDist = distMeters > 950
         ? `${(distMeters / 1000).toFixed(1)} კმ`
@@ -668,7 +813,7 @@ class RoutingEngine {
 
       this.onManeuverUpdate({
         instruction: step.instruction,
-        streetName: step.streetName,
+        streetName: RoutingEngine.hudStreet(step),
         distanceStr: formattedDist,
         icon: step.icon,
         lanes: distMeters < 1000 ? this.getLaneGuidance(step.icon, step) : []   // v3.10.155: only on the approach

@@ -2548,3 +2548,31 @@ a.devices-btn { display: inline-flex; align-items: center; justify-content: cent
 .eta-share-btn { min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(0, 210, 255, 0.5); background: rgba(0, 210, 255, 0.08); color: #fff; font-size: 0.95rem; font-weight: 700; }
 .eta-share-btn.active { background: rgba(16, 185, 129, 0.2); border-color: #10b981; }
 .eta-share-url { font-size: 0.8rem; color: var(--accent-cyan); word-break: break-all; }
+
+/* v3.10.156: a lower confirmed limit on the route ahead, over the limit badge */
+.speed-limit-badge { position: relative; }
+.limit-ahead { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); white-space: nowrap; background: #111827; color: #fff; border: 2px solid #e11d48; border-radius: 10px; padding: 2px 7px; font-size: 0.85rem; font-weight: 800; pointer-events: none; }
+.limit-ahead[hidden] { display: none; }
+/* v3.10.156: voice "alerts only": a small ! on the speaker button */
+#btn-toggle-voice.voice-alerts { position: relative; }
+#btn-toggle-voice.voice-alerts::after { content: "!"; position: absolute; top: 2px; right: 6px; width: 14px; height: 14px; line-height: 14px; border-radius: 50%; background: #f59e0b; color: #111; font-size: 11px; font-weight: 900; text-align: center; }
+/* v3.10.156: height profile + weather on the pass in the route preview */
+.preview-profile { display: block; width: 100%; height: 22px; }
+.preview-profile[hidden] { display: none; }
+.preview-profile path { fill: rgba(56, 189, 248, 0.25); stroke: #38bdf8; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.preview-pass { font-size: 0.8rem; font-weight: 700; color: #bae6fd; padding: 2px 4px; }
+.preview-pass[hidden] { display: none; }
+.preview-pass.bad { color: #fbbf24; }
+/* v3.10.156 (53): the 112 card */
+.hazard-menu button.sos { min-width: 96px; background: #7f1d1d; border-color: #ef4444; }
+.sos-card { position: fixed; left: 16px; bottom: 100px; z-index: 970; width: 380px; max-width: calc(100vw - 110px); padding: 12px 14px; border-radius: 16px; background: rgba(14, 18, 26, 0.98); border: 2px solid #ef4444; color: #fff; box-shadow: var(--shadow-card); display: flex; flex-direction: column; gap: 6px; }
+.sos-title { font-weight: 900; font-size: 1.05rem; color: #fca5a5; padding-right: 40px; }
+.sos-coords { font-size: 1.5rem; font-weight: 900; letter-spacing: 0.5px; font-variant-numeric: tabular-nums; }
+.sos-row { font-size: 0.95rem; color: #e5e7eb; }
+.sos-hint { font-size: 0.8rem; color: #9ca3af; }
+.sos-go { min-height: 44px; border: none; border-radius: 10px; background: #ef4444; color: #fff; font-weight: 800; font-size: 0.95rem; }
+.sos-close { position: absolute; top: 8px; right: 8px; width: 40px; height: 40px; border: none; border-radius: 10px; background: #1f2937; color: #fff; font-size: 1rem; }
+/* v3.10.156 (34): walking QR after arrival */
+.walk-card { position: fixed; left: 16px; bottom: 100px; z-index: 965; padding: 10px; border-radius: 16px; background: rgba(14, 18, 26, 0.98); border: 1px solid rgba(255, 255, 255, 0.2); color: #fff; display: flex; flex-direction: column; align-items: center; gap: 8px; box-shadow: var(--shadow-card); }
+.walk-title { font-weight: 800; font-size: 0.95rem; }
+.walk-qr { background: #fff; padding: 6px; border-radius: 10px; }

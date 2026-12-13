@@ -111,7 +111,7 @@ const login = async (pin) => cookieOf(await req('POST', '/api/auth/pin', { body:
   const SpeedLimitEngine = window.SpeedLimitEngine;
   ok(SpeedLimitEngine.isUnpaved('gravel') && SpeedLimitEngine.isUnpaved('dirt') && !SpeedLimitEngine.isUnpaved('asphalt'), 'surface: gravel / dirt unpaved, asphalt not');
   ok(SpeedLimitEngine.isUnpaved('', 'track', 'grade3') && !SpeedLimitEngine.isUnpaved('', 'track', 'grade1'), 'track grade3 unpaved, grade1 (paved track) not');
-  const fake = { onUnpaved: null, osmLookup: () => ({ unpaved: true, id: 7, name: 'სოფლის გზა' }) };
+  const fake = { onUnpaved: null, routeAhead: () => [], osmLookup: () => ({ unpaved: true, id: 7, name: 'სოფლის გზა' }) };
   const calls = [];
   fake.onUnpaved = (u) => calls.push(u);
   const chk = SpeedLimitEngine.prototype.checkUnpaved;
@@ -172,6 +172,15 @@ const login = async (pin) => cookieOf(await req('POST', '/api/auth/pin', { body:
     await req('POST', '/api/eta-share', { cookie: M, body: { token: tok, stop: true } });
     ok((await req('GET', '/api/eta?t=' + tok)).status === 404, 'stopped: the link is dead');
     ok((await req('GET', '/eta?t=x')).status === 200, '/eta page is public');
+    // v3.10.156: charger reports (42) and OSM notes (50, no call to OSM in these cases)
+    r = await req('POST', '/api/charger-report', { cookie: G, body: { key: '41.7151,44.8271', ok: true } });
+    ok(r.status === 200 && r.json.list.length === 1 && r.json.list[0].guest === true, '42: a guest report is stored as a guest\'s');
+    r = await req('POST', '/api/charger-report', { cookie: M, body: { key: '41.7151,44.8271', ok: false } });
+    ok(r.status === 200 && r.json.list.length === 2 && !r.json.list[1].guest, '42: the owner\'s report');
+    ok((await req('POST', '/api/charger-report', { cookie: M, body: { key: 'x', ok: true } })).status === 400, '42: bad key -> 400');
+    ok((await req('GET', '/api/charger-reports')).status === 401, '42: reports need the PIN');
+    ok((await req('POST', '/api/osm-note', { cookie: G, body: { lat: 41.7, lon: 44.8, reason: 'limit' } })).status === 403, '50: a guest cannot send OSM notes');
+    ok((await req('POST', '/api/osm-note', { cookie: M, body: { lat: 41.7, lon: 44.8, reason: 'free text' } })).status === 400, '50: only the fixed reasons');
     r = await req('POST', '/api/eta-share', { cookie: M, body: { name: 'A', pos: { lat: 41.8, lng: 44.9 } } });
     const tok2 = r.json.token;
     await req('POST', '/api/eta-share', { cookie: M, body: { token: tok2, name: 'B' } });

@@ -116,6 +116,68 @@ const TESLA_MODELS = {
     consumptionPer100Km: 17.3,
     officialRangeKm: 514,
     chargeTip: "💡 NMC/NCA ბატარეა: ყოველდღიურად რეკომენდებულია 80-90%-მდე დამუხტვა"
+  },
+  // v3.10.156: Model 3 "Highland" (2024+) and Model Y "Juniper" (2025+). WLTP ranges as Tesla EU listed them at launch; the
+  // consumption is WLTP × 1.2, the same real-world margin as the older entries above. Estimates until measured in a car.
+  "m3_hl_rwd": {
+    name: "Model 3 RWD Highland (2024+)",
+    series: "Model 3",
+    year: "2024+",
+    drive: "RWD (უკანა)",
+    chemistry: "LFP",
+    batteryKwh: 60,
+    usableKwh: 57.5,
+    consumptionPer100Km: 13.4,
+    officialRangeKm: 513,
+    chargeTip: "💡 LFP ბატარეა: Tesla-ს რეკომენდაციით დატენეთ 100%-მდე კვირაში ერთხელ"
+  },
+  "m3_hl_lr": {
+    name: "Model 3 Long Range AWD Highland (2024+)",
+    series: "Model 3",
+    year: "2024+",
+    drive: "Dual Motor AWD (სრული)",
+    chemistry: "NMC",
+    batteryKwh: 82,
+    usableKwh: 75.0,
+    consumptionPer100Km: 14.3,
+    officialRangeKm: 629,
+    chargeTip: "💡 NMC ბატარეა: ყოველდღიურად რეკომენდებულია 80-90%-მდე დამუხტვა"
+  },
+  "m3_hl_perf": {
+    name: "Model 3 Performance Highland (2024+)",
+    series: "Model 3",
+    year: "2024+",
+    drive: "Dual Motor AWD (სრული)",
+    chemistry: "NMC",
+    batteryKwh: 82,
+    usableKwh: 75.0,
+    consumptionPer100Km: 17.0,
+    officialRangeKm: 528,
+    chargeTip: "💡 NMC ბატარეა: ყოველდღიურად რეკომენდებულია 80-90%-მდე დამუხტვა"
+  },
+  "my_jn_rwd": {
+    name: "Model Y RWD Juniper (2025+)",
+    series: "Model Y",
+    year: "2025+",
+    drive: "RWD (უკანა)",
+    chemistry: "LFP",
+    batteryKwh: 60,
+    usableKwh: 57.5,
+    consumptionPer100Km: 13.8,
+    officialRangeKm: 500,
+    chargeTip: "💡 LFP ბატარეა: Tesla-ს რეკომენდაციით დატენეთ 100%-მდე კვირაში ერთხელ"
+  },
+  "my_jn_lr": {
+    name: "Model Y Long Range AWD Juniper (2025+)",
+    series: "Model Y",
+    year: "2025+",
+    drive: "Dual Motor AWD (სრული)",
+    chemistry: "NMC",
+    batteryKwh: 82,
+    usableKwh: 75.0,
+    consumptionPer100Km: 15.4,
+    officialRangeKm: 586,
+    chargeTip: "💡 NMC ბატარეა: ყოველდღიურად რეკომენდებულია 80-90%-მდე დამუხტვა"
   }
 };
 

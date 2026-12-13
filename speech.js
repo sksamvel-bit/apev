@@ -183,6 +183,8 @@ class SpeechAssistant {
    */
   speak(text, prio) {
     if (this.isMuted || !text) return;
+    // v3.10.156: "alerts only" (🔊 → ⚠️ → 🔇): only safety prompts (priority 1: cameras, speed, ice, lights, "ყურადღება")
+    if (this.alertsOnly && (prio || SpeechAssistant.priorityOf(text)) > 1) return;
 
     const now = Date.now();
     if (text === this.lastPrompt && (now - this.lastPromptTime) < this.minIntervalMs) {
@@ -282,6 +284,16 @@ class SpeechAssistant {
     this.lastPrompt = text;
     this.lastPromptTime = now;
   }
+
+  /** v3.10.156: "all" | "alerts" | "mute". */
+  setVoiceMode(mode) {
+    const wantMute = mode === "mute";
+    this.alertsOnly = mode === "alerts";
+    if (wantMute !== this.isMuted) this.toggleMute();
+    return mode;
+  }
+
+  voiceMode() { return this.isMuted ? "mute" : this.alertsOnly ? "alerts" : "all"; }
 
   toggleMute() {
     this.isMuted = !this.isMuted;

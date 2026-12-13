@@ -30,7 +30,23 @@
     return km < 1 ? Math.round(km * 10) * 100 + " მ" : (km < 10 ? km.toFixed(1) : String(Math.round(km))) + " კმ";
   }
 
-  /** Nearest-first list. opts: { fastOnly, max }. Returns [{ st, km, kw }]. */
+  /**
+   * v3.10.156: does a station's connector list fit the car? plug: "all" | "eu" (CCS2 / Type 2: a European Tesla) | "nacs" (a US
+   * Tesla: NACS sockets only). type: dachar's text, e.g. "CCS2, GBT" or "GBT, Type 1, Type 2". Unknown type passes (no data).
+   */
+  function plugOk(type, plug) {
+    if (!plug || plug === "all") return true;
+    const t = String(type || "").toLowerCase();
+    if (!t) return true;
+    if (plug === "eu") return /ccs\s*2|ccs(?!\s*1)|type\s*2|tesla|supercharger/.test(t);
+    if (plug === "nacs") return /nacs|tesla|supercharger/.test(t);
+    return true;
+  }
+  const PLUG_KEY = "tesla_nav_plug";
+  const PLUG_LABEL = { all: "🔌 ყველა შტეფსელი", eu: "🔌 CCS2 / Type 2 (EU)", nacs: "🔌 NACS (US)" };
+  function savedPlug() { try { const v = localStorage.getItem(PLUG_KEY); return PLUG_LABEL[v] ? v : "all"; } catch (_) { return "all"; } }
+
+  /** Nearest-first list. opts: { fastOnly, plug, max }. Returns [{ st, km, kw }]. */
   function buildList(chargers, pos, opts) {
     opts = opts || {};
     const max = opts.max || MAX_ROWS;
@@ -39,6 +55,7 @@
       if (!st || !isFinite(st.lat) || !isFinite(st.lon)) continue;
       const kw = parsePowerKw(st.power);
       if (opts.fastOnly && kw < FAST_DC_KW) continue;
+      if (!plugOk(st.type, opts.plug)) continue;
       out.push({ st, km: haversineKm(pos.lat, pos.lng, st.lat, st.lon), kw });
     }
     out.sort((a, b) => a.km - b.km);
@@ -96,6 +113,22 @@
         this.filterBtn.classList.toggle("active", this.fastOnly);
         this.render();
       });
+      // v3.10.156: connector filter, kept on this device; tap cycles all -> EU -> NACS
+      this.plug = savedPlug();
+      this.plugBtn = document.createElement("button");
+      this.plugBtn.type = "button";
+      this.plugBtn.className = "cd-filter cd-plug";
+      const paintPlug = () => { this.plugBtn.textContent = PLUG_LABEL[this.plug]; this.plugBtn.classList.toggle("active", this.plug !== "all"); };
+      paintPlug();
+      this.plugBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.plug = { all: "eu", eu: "nacs", nacs: "all" }[this.plug];
+        try { localStorage.setItem(PLUG_KEY, this.plug); } catch (_) {}
+        paintPlug();
+        this.roadFast = null;   // the list changed: road times again
+        this.render();
+      });
+      this.filterBtn.insertAdjacentElement("afterend", this.plugBtn);
     }
 
     isOpen() { return !!this.el && this.el.classList.contains("open"); }
@@ -118,7 +151,7 @@
     render() {
       if (!this.el || !this.engine) return;
       const pos = this.getPos();
-      const rows = applyRoadTimes(buildList(this.engine.chargers, pos, { fastOnly: this.fastOnly }), this.road);
+      const rows = applyRoadTimes(buildList(this.engine.chargers, pos, { fastOnly: this.fastOnly, plug: this.plug }), this.road);
       this.fetchRoad(pos, rows);
       this.countEl.textContent = rows.length ? rows.length + " უახლოესი" : "";
       this.listEl.textContent = "";
@@ -206,5 +239,5 @@
     }
   }
 
-  return { haversineKm, parsePowerKw, formatDistance, buildList, tableUrl, parseTable, applyRoadTimes, roadText, ChargerDrawer, FAST_DC_KW, MAX_ROWS, ROAD_ROWS };
+  return { plugOk, savedPlug, haversineKm, parsePowerKw, formatDistance, buildList, tableUrl, parseTable, applyRoadTimes, roadText, ChargerDrawer, FAST_DC_KW, MAX_ROWS, ROAD_ROWS };
 });

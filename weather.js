@@ -72,7 +72,7 @@ class WeatherEngine {
     }
 
     try {
-      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,precipitation&minutely_15=precipitation,weather_code&forecast_minutely_15=9&timezone=auto`;
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,visibility,precipitation&minutely_15=precipitation,weather_code&forecast_minutely_15=9&timezone=auto`;
       const res = await this.fetchFn(url);
       if (!res.ok) return null;
 
@@ -84,6 +84,9 @@ class WeatherEngine {
         temp: Math.round(curr.temperature_2m),
         tempExact: curr.temperature_2m,
         windKmh: Math.round(curr.wind_speed_10m),
+        gustKmh: isFinite(curr.wind_gusts_10m) ? Math.round(curr.wind_gusts_10m) : null,   // v3.10.156
+        windDir: isFinite(curr.wind_direction_10m) ? curr.wind_direction_10m : null,       // where the wind comes FROM (deg)
+        visibilityM: isFinite(curr.visibility) ? Math.round(curr.visibility) : null,
         humidity: curr.relative_humidity_2m,
         icon: condition.icon,
         text: condition.text,
@@ -123,9 +126,19 @@ class WeatherEngine {
         this.iceWarned = false;
       }
     }
+    // v3.10.156: gusts of 60+ km/h and fog under 300 m, once per episode (again after they ease: gusts < 45, sight > 600 m)
+    if (isFinite(data.gustKmh) && data.gustKmh !== null) {
+      if (data.gustKmh >= GUST_KMH && !this.gustWarned) { this.gustWarned = true; out.push({ kind: "wind", text: "ყურადღება, ძლიერი ქარი: დაბერვა " + data.gustKmh + " კმ/სთ-მდე" }); }
+      else if (data.gustKmh < GUST_KMH - 15) this.gustWarned = false;
+    }
+    if (isFinite(data.visibilityM) && data.visibilityM !== null) {
+      if (data.visibilityM < FOG_M && !this.fogWarned) { this.fogWarned = true; out.push({ kind: "fog", text: "ყურადღება, ნისლი: ხილვადობა დაახლოებით " + Math.max(50, Math.round(data.visibilityM / 50) * 50) + " მეტრი" }); }
+      else if (data.visibilityM > FOG_M * 2) this.fogWarned = false;
+    }
     return out;
   }
 }
+const GUST_KMH = 60, FOG_M = 300;
 
 if (typeof window !== "undefined") window.WeatherEngine = WeatherEngine;
 if (typeof module === "object" && module.exports) module.exports = { WeatherEngine, precipAhead, precipText, isRainCode, isSnowCode, ICE_TEMP_C };

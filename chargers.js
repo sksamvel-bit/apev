@@ -143,6 +143,9 @@ class ChargersEngine {
         <div><strong>ოპერატორი:</strong> <span style="text-transform:capitalize; color:#38bdf8;">${safeOperator}</span></div>
         ${safePrice ? `<div><strong>ტარიფი:</strong> <span style="color:#fbbf24; font-weight:700;">${safePrice}</span></div>` : ''}
         ${safeHours ? `<div><strong>სამუშაო საათები:</strong> ${safeHours}</div>` : ''}
+        <div class="popup-charge-est" style="color:#a7f3d0;"></div>
+        <div class="popup-reports" style="color:#cbd5e1;"></div>
+        <div style="display:flex; gap:6px;"><button type="button" class="popup-rep" data-ok="1" style="flex:1; min-height:40px; border-radius:8px; border:1px solid #10b981; background:transparent; color:#34d399; font-weight:700;">✅ იმუშავა</button><button type="button" class="popup-rep" data-ok="0" style="flex:1; min-height:40px; border-radius:8px; border:1px solid #ef4444; background:transparent; color:#fca5a5; font-weight:700;">❌ არ იმუშავა</button></div>
       </div>
       <button class="popup-dest-btn" style="background: linear-gradient(135deg, #059669, #10b981);">
         ⚡ აქ დამუხტვა (Route)
@@ -150,7 +153,24 @@ class ChargersEngine {
     `;
 
     const popup = new maplibregl.Popup({ offset: 20, closeButton: true, maxWidth: "320px" }).setDOMContent(popupEl);
-    const btn = popupEl.querySelector("button");
+    // v3.10.156: charging time / kWh / ₾ to 80 % from today's battery %, worked out when the popup opens (route-extras.js)
+    popup.on("open", () => {
+      const el = popupEl.querySelector(".popup-charge-est"); if (el && window.RouteExtras) el.textContent = window.RouteExtras.chargeLine(st);
+      ChargersEngine.paintReports(popupEl.querySelector(".popup-reports"), st.key);
+    });
+    // v3.10.156 (42): "worked / did not" with today's date (a dated note, not live status)
+    popupEl.querySelectorAll(".popup-rep").forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      b.disabled = true;
+      try {
+        const r = await fetch("/api/charger-report", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: st.key, ok: b.dataset.ok === "1" }) });
+        const j = r.ok ? await r.json() : null;
+        if (j && j.list) { ChargersEngine.reports[st.key] = j.list; ChargersEngine.paintReports(popupEl.querySelector(".popup-reports"), st.key); if (window.showToast) window.showToast("✔ ჩაიწერა: სხვებიც დაინახავენ", "success", 2500); }
+        else if (window.showToast) window.showToast(j && j.error === "daily-cap" ? "⚠️ დღის ლიმიტი ამოიწურა" : "⚠️ ვერ ჩაიწერა", "error", 3000);
+      } catch (_) { if (window.showToast) window.showToast("⚠️ კავშირი არ არის", "error", 3000); }
+      finally { b.disabled = false; }
+    }));
+    const btn = popupEl.querySelector(".popup-dest-btn");
     btn.onclick = () => {
       popup.remove();
       if (this.onRouteToCharger) this.onRouteToCharger({ lat: st.lat, lng: st.lon, name: st.name, address: st.name });
@@ -232,5 +252,24 @@ class ChargersEngine {
     return this.isEnabled;
   }
 }
+
+// v3.10.156 (42): the dated "worked / did not" notes, read at most every 10 minutes
+ChargersEngine.reports = {};
+ChargersEngine.reportsAt = 0;
+ChargersEngine.reportText = function (list, now = Date.now()) {
+  if (!Array.isArray(list) || !list.length) return "";
+  const r = list[list.length - 1];
+  const days = Math.floor((now - r.t) / 86400000);
+  const when = days <= 0 ? "დღეს" : days === 1 ? "გუშინ" : days + " დღის წინ";
+  return (r.ok ? "✅ მუშაობდა" : "❌ არ მუშაობდა") + ": " + when + (r.guest ? " (სტუმარი)" : "") + (list.length > 1 ? " · სულ " + list.filter((x) => x.ok).length + "/" + list.length + " ✅" : "");
+};
+ChargersEngine.paintReports = async function (el, key) {
+  if (!el) return;
+  if (Date.now() - ChargersEngine.reportsAt > 600000) {
+    ChargersEngine.reportsAt = Date.now();
+    try { const r = await fetch("/api/charger-reports", { cache: "no-store" }); if (r.ok) ChargersEngine.reports = (await r.json()) || {}; } catch (_) {}
+  }
+  el.textContent = ChargersEngine.reportText(ChargersEngine.reports[key]);
+};
 
 window.ChargersEngine = ChargersEngine;

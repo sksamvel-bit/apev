@@ -1878,7 +1878,7 @@
     updateNavBanner();
     if ((S.lastKmh || 0) < 5) enterOverview("park");   // v3.10.140: standing, the whole route until the car drives off
     const rt0 = S.routes[S.routeIdx];
-    emitNav("start", { dest: S.place && S.place.loc ? { lat: S.place.loc.lat, lng: S.place.loc.lng, name: S.place.name } : null, durSec: rt0 ? rt0.durationSec : null, from: S.carPos || null });
+    emitNav("start", { dest: S.place && S.place.loc ? { lat: S.place.loc.lat, lng: S.place.loc.lng, name: S.place.name } : null, durSec: rt0 ? rt0.durationSec : null, distM: rt0 ? rt0.distanceM : null, from: S.carPos || null });
   }
 
   /** Saves the running navigation; called on start and every 30 s while driving (the 10 min freshness above). */

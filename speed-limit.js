@@ -209,6 +209,8 @@ class SpeedLimitEngine {
     // Tier 0: OpenStreetMap maxspeed of the road we are actually on (cached tile lookup, synchronous)
     const osm = this.osmLookup(lat, lng);
     try { this.checkUnpaved(lat, lng, this.lastSpeedKmh || 0); } catch (_) {}   // v3.10.155
+    try { this.checkLimitAhead(lat, lng); } catch (_) {}   // v3.10.156
+    try { this.checkWayNotes(lat, lng, this.lastSpeedKmh || 0); } catch (_) {}   // v3.10.156
     if (osm && osm.limit != null) {
       return { limit: osm.limit, name: osm.name, source: "osm", confidence: osm.confidence };
     }
@@ -403,6 +405,32 @@ class SpeedLimitEngine {
     return Promise.all(jobs);
   }
 
+  /**
+   * v3.10.156 (43) "mountain pack": while parked before a long trip, the limit tiles along the first `maxKm` of the route are asked
+   * one by one (1.2 s apart). Each answer is kept by the browser's HTTP cache (the server sends max-age 1 day), so the tiles are
+   * there when the mobile signal is not. Returns how many tiles were fetched. Base map tiles are not included.
+   */
+  async prefetchRoute(coords, maxKm = 30, maxTiles = 60, gapMs = 1200) {
+    if (!this.osmEnabled || !coords || coords.length < 2 || this._packBusy) return 0;
+    this._packBusy = true;
+    const keys = new Map();
+    let acc = 0, since = 1e9;
+    for (let k = 0; k < coords.length && keys.size < maxTiles; k++) {
+      if (k > 0) { const d = this.haversineMeters(coords[k - 1][0], coords[k - 1][1], coords[k][0], coords[k][1]); acc += d; since += d; }
+      if (acc > maxKm * 1000) break;
+      if (since >= 300 || k === 0) { since = 0; const [i, j] = this.tileIndex(coords[k][0], coords[k][1]); keys.set(this.tileKey(i, j), [i, j]); }
+    }
+    let n = 0;
+    try {
+      for (const [i, j] of keys.values()) {
+        if (this.osmTiles.has(this.tileKey(i, j))) continue;
+        try { await this.fetchTile(i, j); n++; } catch (_) { break; }   // Overpass trouble: stop, the normal path still works
+        await new Promise((r) => setTimeout(r, gapMs));
+      }
+    } finally { this._packBusy = false; }
+    return n;
+  }
+
   requestTile(i, j) {
     const key = this.tileKey(i, j);
     const hit = this.osmTiles.get(key);
@@ -466,6 +494,9 @@ class SpeedLimitEngine {
         mFwd: t["maxspeed:forward"],
         mBwd: t["maxspeed:backward"],
         unpaved: SpeedLimitEngine.isUnpaved(t.surface, t.highway, t.tracktype) || undefined,   // v3.10.155 (OSM surface)
+        bus: SpeedLimitEngine.hasBusLane(t) || undefined,                                      // v3.10.156 (45)
+        haz: SpeedLimitEngine.roadHazard(t.hazard) || undefined,                               // v3.10.156 (46)
+        cond: t["maxspeed:conditional"] ? String(t["maxspeed:conditional"]).slice(0, 60) : undefined,
         pts: el.geometry.map(g => [g.lat, g.lon])
       });
     }
@@ -522,8 +553,105 @@ class SpeedLimitEngine {
       highway: w.highway,
       name: w.name || w.highway,
       unpaved: !!w.unpaved,
+      bus: !!w.bus,
+      haz: w.haz || null,
+      cond: w.cond || null,
       id: w.id
     };
+  }
+
+  /** v3.10.156: points on the active OSRM route `aheads` metres ahead of the car: [{ lat, lng, ahead }] ([] when not navigating). */
+  routeAhead(lat, lng, aheads) {
+    const out = [], re = this.routingEngine;
+    if (!(re && re.isNavigating && re.activeRoute && re.cumDist && re.cumDist.length && typeof re.progressMeters === "function")) return out;
+    const coords = re.activeRoute.coordinates, cum = re.cumDist, prog = re.progressMeters({ lat, lng });
+    let k = 0;
+    for (const ahead of aheads) {   // aheads ascending: one pass
+      const target = prog + ahead;
+      while (k < cum.length - 1 && cum[k] < target) k++;
+      if (cum[k] >= target && coords[k]) out.push({ lat: coords[k][0], lng: coords[k][1], ahead });
+    }
+    return out;
+  }
+
+  /**
+   * v3.10.156: a lower CONFIRMED limit on the route ahead ("→40 · 300 მ" over the badge), 100-600 m, at most every 3 s, cached
+   * OSM tiles only. Never from an estimate ("60?"), never when today's limit is unknown. Returns { limit, ahead } or null.
+   */
+  checkLimitAhead(lat, lng, now = Date.now()) {
+    if (now - (this._aheadAt || 0) < 3000) return this._ahead || null;
+    this._aheadAt = now;
+    let found = null;
+    const cur = this.currentLimit;
+    if (typeof cur === "number" && cur > 0) {
+      const heading = this.osmHeading;
+      this.osmHeading = null;
+      try {
+        for (const sp of this.routeAhead(lat, lng, [100, 200, 300, 400, 500, 600])) {
+          const w = this.osmLookup(sp.lat, sp.lng);
+          if (w && w.confidence === "confirmed" && w.limit != null && w.limit <= cur - 10) { found = { limit: w.limit, ahead: sp.ahead }; break; }
+          if (w && w.limit != null && w.limit !== cur) break;   // a different (higher or estimated) limit comes first: nothing to say
+        }
+      } finally { this.osmHeading = heading; }
+    }
+    this._ahead = found;
+    if (typeof document !== "undefined") {
+      const el = this._aheadEl || (this._aheadEl = document.getElementById("speed-limit-ahead"));
+      if (el) {
+        const txt = found ? "→" + found.limit + " · " + found.ahead + " მ" : "";
+        if (el.textContent !== txt) el.textContent = txt;
+        el.hidden = !found;
+      }
+    }
+    return found;
+  }
+
+  /** v3.10.156 (45): a bus (or PSV) lane on this road: busway=*, lanes:bus / lanes:psv > 0, bus:lanes / psv:lanes with "designated". */
+  static hasBusLane(t) {
+    if (!t) return false;
+    if (/^(lane|opposite_lane)$/.test(String(t.busway || t["busway:right"] || t["busway:both"] || t["busway:left"] || ""))) return true;
+    if (parseInt(t["lanes:bus"] || t["lanes:psv"] || "0", 10) > 0) return true;
+    return /designated/.test(String(t["bus:lanes"] || t["psv:lanes"] || t["bus:lanes:forward"] || t["psv:lanes:forward"] || ""));
+  }
+
+  /** v3.10.156 (46): OSM hazard=* values worth a warning -> Georgian text, else null. */
+  static roadHazard(v) {
+    const H = { falling_rocks: "ქვაცვენა", landslide: "მეწყერი", avalanche: "ზვავსაშიში", rockfall: "ქვაცვენა", ice: "ყინული", flooding: "დატბორვა", curves: "მოსახვევები", animal_crossing: "ცხოველები გზაზე", cattle: "საქონელი გზაზე" };
+    return H[String(v || "").toLowerCase()] || null;
+  }
+
+  /**
+   * v3.10.156 (45, 46): road notes from the same cached tiles: a bus lane on the car's road, a hazard sign (falling rocks …) on it or
+   * on the route up to 500 m ahead, a conditional limit ("60 @ wet"). Each kind once per road per 15 min, at most every 5 s.
+   */
+  checkWayNotes(lat, lng, speedKmh, now = Date.now()) {
+    if (!this.onWayNote || now - (this._noteAt || 0) < 5000 || !(speedKmh > 5)) return null;
+    this._noteAt = now;
+    this._noteSeen = this._noteSeen || new Map();
+    const spots = [{ lat, lng, ahead: 0 }].concat(this.routeAhead(lat, lng, [250, 500]));
+    const heading = this.osmHeading;
+    for (const sp of spots) {
+      if (sp.ahead) this.osmHeading = null;
+      const w = this.osmLookup(sp.lat, sp.lng);
+      this.osmHeading = heading;
+      if (!w) continue;
+      const kinds = [];
+      if (w.haz) kinds.push({ kind: "hazard", value: w.haz });
+      if (!sp.ahead && w.bus) kinds.push({ kind: "bus" });
+      if (!sp.ahead && w.cond) kinds.push({ kind: "cond", value: w.cond });
+      for (const k of kinds) {
+        // OSM splits one avenue / mountain road into many short ways: the road's NAME is the key (+ 3 min per kind at least)
+        const key = k.kind + ":" + (w.name || w.id) + ":" + (k.value || "");
+        if (now - (this._noteSeen.get(key) || 0) < 15 * 60000 || now - (this._noteSeen.get("kind:" + k.kind) || 0) < 3 * 60000) continue;
+        this._noteSeen.set(key, now);
+        this._noteSeen.set("kind:" + k.kind, now);
+        if (this._noteSeen.size > 300) this._noteSeen.delete(this._noteSeen.keys().next().value);
+        const note = Object.assign({ ahead: sp.ahead, name: w.name }, k);
+        this.onWayNote(note);
+        return note;
+      }
+    }
+    return null;
   }
 
   /** v3.10.155: OSM surface values that mean a dirt / gravel road (a Tesla's low floor and tyres care). */
@@ -541,17 +669,7 @@ class SpeedLimitEngine {
     if (!this.onUnpaved || now - (this._unpavedAt || 0) < 5000) return null;
     this._unpavedAt = now;
     this._unpavedSeen = this._unpavedSeen || new Map();
-    const spots = [{ lat, lng, ahead: 0 }];
-    const re = this.routingEngine;
-    if (re && re.isNavigating && re.activeRoute && re.cumDist && re.cumDist.length && typeof re.progressMeters === "function") {
-      const coords = re.activeRoute.coordinates, cum = re.cumDist, prog = re.progressMeters({ lat, lng });
-      for (const ahead of [150, 300, 500]) {
-        const target = prog + ahead;
-        let k = 0;
-        while (k < cum.length - 1 && cum[k] < target) k++;
-        if (cum[k] >= target && coords[k]) spots.push({ lat: coords[k][0], lng: coords[k][1], ahead });
-      }
-    }
+    const spots = [{ lat, lng, ahead: 0 }].concat(this.routeAhead(lat, lng, [150, 300, 500]));
     const heading = this.osmHeading;
     for (const sp of spots) {
       if (sp.ahead) this.osmHeading = null;   // a point on the route: no heading preference there
@@ -559,9 +677,10 @@ class SpeedLimitEngine {
       this.osmHeading = heading;
       if (!w || !w.unpaved) continue;
       if (!sp.ahead && !(speedKmh > 5)) continue;   // parked on it: nothing to warn about yet
-      const last = this._unpavedSeen.get(w.id) || 0;
+      const uk = w.name || w.id;   // v3.10.156: by road name (one road = many short OSM ways)
+      const last = this._unpavedSeen.get(uk) || 0;
       if (now - last < 10 * 60000) continue;
-      this._unpavedSeen.set(w.id, now);
+      this._unpavedSeen.set(uk, now);
       if (this._unpavedSeen.size > 200) this._unpavedSeen.delete(this._unpavedSeen.keys().next().value);
       this.onUnpaved({ ahead: sp.ahead, name: w.name });
       return sp;
