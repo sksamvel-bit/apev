@@ -2489,3 +2489,19 @@ body.dock-v2 .dock-divider {
 body.dock-v2 .dock-controls { grid-auto-rows: auto; }
 body.dock-v2 .dock-controls > .dock-btn { height: 50px; }
 #gmap-btn-places[hidden] { display: none; }
+
+/* v3.10.153: "📷 კამერა აქ" (one tap, next to the speed limit badge) and the ?accel=1 timer card */
+.cam-report-btn { align-self: center; width: 48px; height: 48px; padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: rgba(14, 18, 26, 0.94); border: 2px solid rgba(225, 29, 72, 0.55); color: #fecaca; box-shadow: var(--shadow-card); cursor: pointer; }
+.cam-report-btn[hidden] { display: none; }
+.cam-report-btn svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.cam-report-btn:active { background: #7f1d1d; }
+.cam-report-btn.sent { border-color: #10b981; color: #a7f3d0; }
+.accel-card { align-self: center; padding: 6px 12px; border-radius: 12px; background: rgba(14, 18, 26, 0.94); border: 2px solid rgba(255, 255, 255, 0.18); color: #e2e8f0; font-size: 1rem; font-weight: 800; white-space: nowrap; font-feature-settings: "tnum"; }
+.accel-card.armed { border-color: #f59e0b; color: #fde68a; }
+.accel-card.running { border-color: #10b981; color: #a7f3d0; }
+.accel-card.done { border-color: #00d2ff; }
+.devices-extra { margin-top: 6px; }
+.devices-extra .devices-btn { flex: 1 1 0; }
+.devices-viewhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.devices-list { max-height: 300px; overflow-y: auto; }
+a.devices-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }

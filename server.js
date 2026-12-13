@@ -22,7 +22,7 @@ const STATIC_WHITELIST = new Set([
   'maplibre-gl.js','maplibre-gl.css','map-gl.js',
   'app.js','routing.js','traffic.js','traffic-signals.js','chargers.js','charger-list.js','search.js','tesla-style.js',
   'battery.js','weather.js','devices-panel.js','speech.js','turn-audio.js','speed-limit.js','speed-cameras.js',
-  'sim-drive.js','gmap.js',
+  'sim-drive.js','gmap.js','accel-timer.js',
   'manifest.json','icon.svg','icon-192.png','icon-512.png','sw.js'
 ]);
 
@@ -289,7 +289,7 @@ function isRateLimitedTelemetry(ip) {
 const PUBLIC_AUTH_PATHS = new Set([
   '/healthz', '/api/info', '/remote.html', '/manifest.json',
   '/icon.svg', '/icon-192.png', '/icon-512.png', '/sw.js',
-  '/api/auth/pin', '/api/telemetry/error'
+  '/api/auth/pin', '/api/telemetry/error', '/api/csp-report'
 ]);
 
 function isPublicAuthPath(p) {
@@ -1135,6 +1135,110 @@ function savePlans() {
   return Promise.resolve(true);
 }
 
+/**
+ * v3.10.153: "📷 კამერა აქ" (the car's one-tap camera report). A tap stores the car's GPS point, heading and speed as a PENDING
+ * report; nothing reaches the warnings until the owner confirms it in the devices panel (/api/admin/cameras). Confirmed reports
+ * are added to /api/cameras next to the OSM list. A second tap near the same spot and direction counts on the same report (×2).
+ * Kept in Upstash (<UPSTASH_REDIS_KEY>_camreports) because Render's disk is wiped on deploy; a local file without Upstash. A failed
+ * read never becomes an empty list that a later write would save over the real one: the write is refused (503) instead.
+ */
+const CAMREP_STORE = quotaAdapter
+  ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: (process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota') + '_camreports', timeoutMs: 6000 })
+  : null;
+const CAMREP_FILE = path.join(process.env.DATA_DIR || PUBLIC_DIR, 'camera-reports.json');
+const CAMREP_MAX = 300, CAMREP_PER_DAY = 40, CAMREP_SAME_M = 40;
+let camReports = null, camReportsLoading = null;
+const camReportHits = new Map();   // ip -> { day, n }
+function loadCamReports() {
+  if (camReports) return Promise.resolve(camReports);
+  if (!camReportsLoading) {
+    camReportsLoading = (async () => {
+      let v = null;
+      if (CAMREP_STORE) v = await CAMREP_STORE.load();   // rejects when Upstash cannot be read: then no list (and no write)
+      else { try { v = JSON.parse(fs.readFileSync(CAMREP_FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+      const list = v && Array.isArray(v.list) ? v.list : [];
+      camReports = { seq: Math.max(Number(v && v.seq) || 0, list.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0)), list };
+      return camReports;
+    })().finally(() => { camReportsLoading = null; });
+  }
+  return camReportsLoading;
+}
+function saveCamReports() {
+  if (CAMREP_STORE) return CAMREP_STORE.save(camReports).catch(() => false);
+  try { fs.writeFileSync(CAMREP_FILE, JSON.stringify(camReports)); } catch (_) { return Promise.resolve(false); }
+  return Promise.resolve(true);
+}
+/** A report body from the car -> { lat, lon, dir, spd, acc } or null. Georgia and around only (the same box as the Overpass tiles). */
+function cleanCamReport(d) {
+  if (!d || typeof d !== 'object') return null;
+  const lat = Number(d.lat), lon = Number(d.lon), dir = Number(d.dir), spd = Number(d.spd), acc = Number(d.acc);
+  if (!(lat >= 36 && lat <= 46 && lon >= 26 && lon <= 51)) return null;
+  const r6 = (x) => Math.round(x * 1e6) / 1e6;
+  return {
+    lat: r6(lat), lon: r6(lon),
+    dir: isFinite(dir) && d.dir !== null && d.dir !== '' ? Math.round(((dir % 360) + 360) % 360) : null,
+    spd: isFinite(spd) && spd >= 0 && spd < 300 ? Math.round(spd) : null,
+    acc: isFinite(acc) && acc >= 0 && acc < 10000 ? Math.round(acc) : null
+  };
+}
+/** Adds a report (or counts it on a report within 40 m facing the same way). Returns { report, merged }. */
+function addCamReport(c, kind, now) {
+  const near = camReports.list.find((r) => SpeedCameras.distanceM(r.lat, r.lon, c.lat, c.lon) <= CAMREP_SAME_M &&
+    (r.dir == null || c.dir == null || SpeedCameras.angleDiff(r.dir, c.dir) <= 45));
+  if (near) { near.n = (near.n || 1) + 1; near.last = now; return { report: near, merged: true }; }
+  const report = Object.assign({ id: ++camReports.seq, t: now, last: now, n: 1, by: kind === 'master' ? 'master' : 'guest', ok: false }, c);
+  camReports.list.push(report);
+  return { report, merged: false };
+}
+/** Confirmed reports in the /api/cameras shape (ids "u<n>", so they never collide with OSM node ids). */
+function confirmedCameras() {
+  if (!camReports) return [];
+  return camReports.list.filter((r) => r.ok).map((r) => ({ id: 'u' + r.id, lat: r.lat, lon: r.lon, ms: 0, dir: r.dir, avg: false, user: true }));
+}
+
+/**
+ * v3.10.153: Content-Security-Policy-Report-Only. A full policy that BLOCKS NOTHING: the browser only reports what it would have
+ * blocked to /api/csp-report, and the owner sees the counts in the devices panel (/api/admin/csp). When the car has run it for a
+ * while without unexpected reports, the policy can be switched to enforcing. Only HTML pages carry it.
+ */
+const CSP_REPORT_ONLY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' https://maps.googleapis.com https://maps.gstatic.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "img-src 'self' data: blob: https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.ggpht.com https://tiles.openfreemap.org https://tile.openstreetmap.org https://server.arcgisonline.com https://*.basemaps.cartocdn.com https://api.tomtom.com",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.google.com https://router.project-osrm.org https://routing.openstreetmap.de https://tiles.openfreemap.org https://tile.openstreetmap.org https://server.arcgisonline.com https://*.basemaps.cartocdn.com https://overpass-api.de https://overpass.private.coffee https://maps.mail.ru https://api.open-meteo.com https://api.tomtom.com data: blob:",
+  "worker-src 'self' blob:",
+  "child-src 'self' blob:",
+  "media-src 'self' data: blob:",
+  "manifest-src 'self'",
+  "object-src 'none'", "base-uri 'self'", "frame-ancestors 'self'", "form-action 'self'",
+  'report-uri /api/csp-report'
+].join('; ');
+const cspReports = new Map();   // "directive blocked" -> { directive, blocked, page, n, first, last }
+let cspReportsTotal = 0;
+/** One browser report (the old "csp-report" object or a Reporting API entry) -> { directive, blocked, page } or null. */
+function parseCspReport(j) {
+  const r = j && (j['csp-report'] || (j.body && typeof j.body === 'object' ? j.body : null) || j);
+  if (!r || typeof r !== 'object') return null;
+  const directive = String(r['effective-directive'] || r.effectiveDirective || r['violated-directive'] || r.violatedDirective || '').split(' ')[0].slice(0, 40);
+  let blocked = String(r['blocked-uri'] || r.blockedURL || r.blockedUri || '').slice(0, 300);
+  try { if (/^[a-z]+:\/\//i.test(blocked)) blocked = new URL(blocked).origin; } catch (_) {}
+  let page = String(r['document-uri'] || r.documentURL || '').slice(0, 300);
+  try { page = new URL(page).pathname; } catch (_) { page = ''; }
+  if (!directive) return null;
+  return { directive, blocked: blocked.slice(0, 80) || '(none)', page: page.slice(0, 40) };
+}
+function rememberCspReport(rep, now) {
+  const key = rep.directive + ' ' + rep.blocked;
+  const old = cspReports.get(key);
+  cspReportsTotal++;
+  if (old) { old.n++; old.last = now; return; }
+  if (cspReports.size >= 100) return;   // a flood of new keys cannot grow memory
+  cspReports.set(key, Object.assign({ n: 1, first: now, last: now }, rep));
+  console.warn('[csp-report-only]', rep.directive, rep.blocked, 'on', rep.page || '?');
+}
+
 const PIN_LOGIN_HTML = `<!DOCTYPE html>
 <html lang="ka">
 <head>
@@ -1231,6 +1335,8 @@ const server = http.createServer((req, res) => {
   res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'");
   res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(), payment=()');
   if (req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=15552000');
+  // v3.10.153: the full policy in report-only mode, on the HTML pages only (it blocks nothing; see CSP_REPORT_ONLY)
+  if (pathname === '/' || pathname === '/index.html' || pathname === '/remote.html') res.setHeader('Content-Security-Policy-Report-Only', CSP_REPORT_ONLY);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -1263,6 +1369,26 @@ const server = http.createServer((req, res) => {
       });
       return;
     }
+  }
+
+  // v3.10.153: CSP report-only violations from the browser (public: the PIN page reports too). Small bodies, rate-limited per IP,
+  // at most 100 different kinds kept in memory; the owner reads them in the devices panel (/api/admin/csp).
+  if (pathname === '/api/csp-report') {
+    if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 8192) req.destroy(); });
+    req.on('end', () => {
+      if (!isRateLimitedTelemetry(clientIp(req))) {
+        try {
+          const j = JSON.parse(body);
+          for (const one of (Array.isArray(j) ? j.slice(0, 10) : [j])) { const r = parseCspReport(one); if (r) rememberCspReport(r, Date.now()); }
+        } catch (_) {}
+      }
+      res.writeHead(204);
+      res.end();
+    });
+    return;
   }
 
   // Authentication: PIN submission
@@ -1365,6 +1491,40 @@ const server = http.createServer((req, res) => {
     const send = (code, obj, extra) => { res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, extra || {})); res.end(JSON.stringify(obj)); };
     const me = RAW_PINS.length ? currentDevice(req) : null;
     if (!me || me.kind !== 'master') return send(403, { error: 'master-only' });
+    // v3.10.153: CSP report-only counts and the "📷 კამერა აქ" reports (confirm / delete)
+    if (pathname === '/api/admin/csp' && req.method === 'GET') {
+      return send(200, { total: cspReportsTotal, list: Array.from(cspReports.values()).sort((a, b) => b.n - a.n).slice(0, 30) });
+    }
+    if (pathname === '/api/admin/cameras' || pathname === '/api/admin/camera') {
+      const camView = () => {
+        const osm = (camerasCache && camerasCache.cameras) || [];
+        const list = camReports.list.slice().sort((a, b) => (a.ok - b.ok) || (b.last - a.last)).map((r) => Object.assign({}, r, {
+          osmNear: osm.some((c) => Math.abs(c.lat - r.lat) < 0.001 && Math.abs(c.lon - r.lon) < 0.0015 && SpeedCameras.distanceM(c.lat, c.lon, r.lat, r.lon) <= 60)
+        }));
+        return { list, pending: list.filter((r) => !r.ok).length };
+      };
+      if (pathname === '/api/admin/cameras' && req.method === 'GET') {
+        return loadCamReports().then(() => send(200, camView()), () => send(503, { error: 'store-unavailable' }));
+      }
+      if (req.method !== 'POST' || pathname !== '/api/admin/camera') return send(405, { error: 'method' });
+      try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+      let cb = '';
+      req.setEncoding('utf8');
+      req.on('data', (c) => { cb += c; if (cb.length > 256) req.destroy(); });
+      req.on('end', () => {
+        let p = {};
+        try { p = JSON.parse(cb || '{}'); } catch (_) { return send(400, { error: 'json' }); }
+        loadCamReports().then(() => {
+          const i = camReports.list.findIndex((r) => r.id === Number(p.id));
+          if (i < 0) return send(404, { error: 'unknown' });
+          if (p.action === 'ok') { camReports.list[i].ok = true; camReports.list[i].okAt = Date.now(); }
+          else if (p.action === 'del') camReports.list.splice(i, 1);
+          else return send(400, { error: 'action' });
+          return saveCamReports().then((saved) => saved === false ? send(503, { error: 'store-unavailable' }) : send(200, camView()));
+        }, () => send(503, { error: 'store-unavailable' }));
+      });
+      return;
+    }
     const st = AUTH.state;
     const view = (cur) => {
       const masters = Object.keys(st.masters).map((t) => {
@@ -1637,12 +1797,46 @@ const server = http.createServer((req, res) => {
 
   // API Endpoint: /api/cameras (fixed speed cameras, OSM data cached 24 h; behind the PIN gate)
   if (pathname === '/api/cameras') {
-    getSpeedCameras().then(c => {
+    // v3.10.153: + the owner's confirmed "📷 კამერა აქ" reports (ids "u<n>"); a failed report read leaves only the OSM list
+    Promise.all([getSpeedCameras(), loadCamReports().catch(() => null)]).then(([c]) => {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, max-age=3600' });
-      res.end(JSON.stringify({ updated: c.t, cameras: c.cameras }));
+      res.end(JSON.stringify({ updated: c.t, cameras: c.cameras.concat(confirmedCameras()) }));
     }).catch(() => {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ updated: 0, cameras: [] }));
+    });
+    return;
+  }
+
+  // API Endpoint: POST /api/camera-report {lat, lon, dir, spd, acc} - the car's "📷 კამერა აქ" button (v3.10.153). Behind the PIN
+  // gate (any signed-in device); the report waits for the owner's OK in the devices panel. 40 a day per IP, 300 kept in all.
+  if (pathname === '/api/camera-report') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+    if (req.method !== 'POST') return send(405, { error: 'method' });
+    try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => { body += c; if (body.length > 512) req.destroy(); });
+    req.on('end', () => {
+      let c = null;
+      try { c = cleanCamReport(JSON.parse(body || '{}')); } catch (_) {}
+      if (!c) return send(400, { error: 'position' });
+      const ip = clientIp(req), day = new Date().toISOString().slice(0, 10);
+      const h = camReportHits.get(ip);
+      if (h && h.day === day && h.n >= CAMREP_PER_DAY) return send(429, { error: 'too-many' });
+      loadCamReports().then(() => {
+        const now = Date.now();
+        if (camReports.list.length >= CAMREP_MAX && !camReports.list.some((r) => SpeedCameras.distanceM(r.lat, r.lon, c.lat, c.lon) <= CAMREP_SAME_M)) return send(429, { error: 'full' });
+        const me = RAW_PINS.length ? currentDevice(req) : null;
+        const { report, merged } = addCamReport(c, me ? me.kind : 'master', now);
+        if (camReportHits.size > 2000) camReportHits.clear();
+        camReportHits.set(ip, { day, n: (h && h.day === day ? h.n : 0) + 1 });
+        return saveCamReports().then((saved) => {
+          if (saved !== false) return send(200, { ok: true, id: report.id, n: report.n, merged });
+          if (merged) report.n--; else camReports.list.splice(camReports.list.indexOf(report), 1);   // not saved: not kept (the car retries)
+          send(503, { error: 'store-unavailable' });
+        });
+      }, () => send(503, { error: 'store-unavailable' }));
     });
     return;
   }

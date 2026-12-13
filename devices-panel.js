@@ -55,6 +55,33 @@
     return out;
   }
 
+  /**
+   * v3.10.153: rows of the "📷 კამერა აქ" reports: [{ id, ok, title, sub, map }]. Not confirmed first; "×2" = tapped twice there,
+   * "OSM-ში უკვე არის" = an OSM camera is within 60 m (most likely a duplicate).
+   */
+  function camRows(data, now) {
+    const out = [];
+    for (const r of (data && data.list) || []) {
+      const bits = [ago(r.last || r.t, now)];
+      if (r.spd != null) bits.push(r.spd + " კმ/სთ");
+      if (r.n > 1) bits.push("×" + r.n);
+      if (r.by === "guest") bits.push("სტუმარი");
+      const sub = [r.lat.toFixed(5) + ", " + r.lon.toFixed(5), r.dir != null ? "მიმართ. " + r.dir + "°" : "მიმართ. უცნობი", r.acc != null ? "±" + r.acc + " მ" : ""].filter(Boolean).join(" · ");
+      out.push({
+        id: r.id, ok: !!r.ok,
+        title: (r.ok ? "✅ " : "📷 ") + "#" + r.id + " · " + bits.filter(Boolean).join(" · ") + (r.osmNear ? " · OSM-ში უკვე არის" : ""),
+        sub,
+        map: "https://www.google.com/maps?q=" + r.lat + "," + r.lon
+      });
+    }
+    return out;
+  }
+
+  /** v3.10.153: CSP report-only rows: [{ title, sub }] ("script-src · https://x.com ×3"). */
+  function cspRows(data, now) {
+    return ((data && data.list) || []).map((r) => ({ title: r.directive + " · " + r.blocked + " ×" + r.n, sub: [r.page, "ბოლოს: " + ago(r.last, now)].filter(Boolean).join(" · ") }));
+  }
+
   // ------------------------------------------------------------------ browser part
   function init() {
     if (typeof document === "undefined") return;
@@ -62,6 +89,7 @@
     if (!box || !btn) return;
     const win = box.closest ? box.closest(".settings-modal-window") : null;
     let busy = false, editing = null, shownPin = null, data = null;
+    let view = "devices", cams = null, csp = null;   // v3.10.153: the panel shows one view at a time (the window keeps its size)
 
     const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
     const button = (cls, text, fn, confirmText) => {
@@ -94,9 +122,56 @@
       return wrap;
     }
 
+    /** v3.10.153: the "📷 კამერები" and "🛡️ CSP" views, in place of the devices view. */
+    function renderExtra() {
+      const back = button("", "← მოწყობილობები", () => { view = "devices"; render(); });
+      const head = el("div", "devices-viewhead");
+      head.appendChild(el("h3", "devices-title", view === "cams" ? "📷 მონიშნული კამერები" : "🛡️ CSP (მხოლოდ შეტყობინება)"));
+      head.appendChild(back);
+      box.appendChild(head);
+      const list = el("div", "devices-list");
+      box.appendChild(list);
+      if (view === "cams") {
+        const r = camRows(cams);
+        if (!cams) list.appendChild(el("div", "devices-meta", "იტვირთება…"));
+        else if (!r.length) list.appendChild(el("div", "devices-meta", "ჯერ არაფერია: მანქანაში დააჭირე 📷+ ღილაკს სიჩქარის კამერასთან"));
+        for (const it of r) {
+          const row = el("div", "devices-row" + (it.ok ? "" : " current"));
+          const info = el("div", "devices-info");
+          info.appendChild(el("div", "devices-name", it.title));
+          info.appendChild(el("div", "devices-meta", it.sub));
+          row.appendChild(info);
+          const acts = el("div", "devices-acts");
+          const a = el("a", "devices-btn", "🗺️");
+          a.href = it.map; a.target = "_blank"; a.rel = "noopener noreferrer"; a.title = "რუკაზე ნახვა";
+          a.addEventListener("click", (e) => e.stopPropagation());
+          acts.appendChild(a);
+          if (!it.ok) acts.appendChild(button("primary", "✓ დადასტურება", () => camAct(it.id, "ok")));
+          acts.appendChild(button("danger", "🗑", () => camAct(it.id, "del"), "წავშალო?"));
+          row.appendChild(acts);
+          list.appendChild(row);
+        }
+        box.appendChild(el("div", "devices-note", "დადასტურებული კამერა გაფრთხილებებს ემატება (OSM-ის კამერებთან ერთად)"));
+      } else {
+        const r = cspRows(csp);
+        if (!csp) list.appendChild(el("div", "devices-meta", "იტვირთება…"));
+        else if (!r.length) list.appendChild(el("div", "devices-meta", "შეტყობინება არ არის: ეს წესი ახლა არაფერს დაბლოკავდა"));
+        for (const it of r) {
+          const row = el("div", "devices-row");
+          const info = el("div", "devices-info");
+          info.appendChild(el("div", "devices-name", it.title));
+          if (it.sub) info.appendChild(el("div", "devices-meta", it.sub));
+          row.appendChild(info);
+          list.appendChild(row);
+        }
+        box.appendChild(el("div", "devices-note", "არაფერს ბლოკავს. სერვერის გადატვირთვისას სია იწმინდება."));
+      }
+    }
+
     function render() {
-      const r = rows(data);
       box.textContent = "";
+      if (view !== "devices") { renderExtra(); box.hidden = false; if (win) win.classList.add("has-devices"); return; }
+      const r = rows(data);
       box.appendChild(el("h3", "devices-title", "🔐 მოწყობილობები"));
       if (data.degraded) box.appendChild(el("div", "devices-note warn", "⚠️ საცავი დროებით მიუწვდომელია: ცვლილებები ახლა არ შეინახება."));
       if (shownPin) {
@@ -139,6 +214,12 @@
       if (editing === "new") guests.appendChild(editor("new"));
       else if (r.guests.length < (data.maxGuests || 10)) guests.appendChild(button("wide", "＋ სტუმრის დამატება", () => { editing = "new"; shownPin = null; render(); }));
 
+      // v3.10.153: the camera reports and the CSP report-only counts
+      const extra = el("div", "devices-acts devices-extra");
+      const pend = cams && cams.pending ? " (" + cams.pending + " ახალი)" : "";
+      extra.appendChild(button(cams && cams.pending ? "primary" : "", "📷 კამერები" + pend, () => { view = "cams"; render(); }));
+      extra.appendChild(button("", "🛡️ CSP" + (csp && csp.total ? " (" + csp.total + ")" : ""), () => { view = "csp"; render(); }));
+      box.appendChild(extra);
       box.appendChild(button("danger wide", "🚪 ყველა სხვა მოწყობილობის გამოყვანა", () => act("/api/admin/revoke-others", {}), "დარწმუნებული? სტუმრებიც გამოვლენ"));
       box.appendChild(el("div", "devices-note", "მოხსნა: სტუმარი გამოდის, PIN რჩება · 🔑: ახალი PIN · მთავარი PIN: მხოლოდ Render-ში"));
       box.hidden = false;
@@ -150,9 +231,36 @@
         const res = await fetch("/api/admin/devices", { cache: "no-store" });
         if (!res.ok) { box.hidden = true; if (win) win.classList.remove("has-devices"); return; }   // guest / open mode
         data = await res.json();
-        editing = null; shownPin = null;
+        editing = null; shownPin = null; view = "devices";
         render();
+        loadExtra();
       } catch (_) { box.hidden = true; if (win) win.classList.remove("has-devices"); }
+    }
+
+    /** v3.10.153: the two extra lists, after the devices (their failure leaves the devices view as it is). */
+    async function loadExtra() {
+      const get = (u) => fetch(u, { cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => null);
+      const [c, p] = await Promise.all([get("/api/admin/cameras"), get("/api/admin/csp")]);
+      cams = c; csp = p;
+      if (data) render();
+    }
+
+    async function camAct(id, action) {
+      if (busy) return;
+      busy = true;
+      try {
+        const res = await fetch("/api/admin/camera", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, action }) });
+        const j = await res.json().catch(() => ({}));
+        if (res.ok) {
+          cams = j;
+          render();
+          // a confirmed camera warns on this screen at once (the list is otherwise read once per start)
+          if (window.camerasEngine && typeof window.camerasEngine.load === "function") window.camerasEngine.load({ fresh: true });
+          if (window.showToast) window.showToast(action === "ok" ? "📷 დადასტურდა" : "📷 წაიშალა", "success", 2000);
+        } else if (window.showToast) window.showToast(errorText(j.error, res.status), "error", 3500);
+      } catch (_) {
+        if (window.showToast) window.showToast("კავშირის შეცდომა", "error", 3000);
+      } finally { busy = false; }
     }
 
     async function act(url, body) {
@@ -178,5 +286,5 @@
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
   }
 
-  return { ago, rows, icon, errorText };
+  return { ago, rows, icon, errorText, camRows, cspRows };
 });

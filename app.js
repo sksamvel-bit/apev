@@ -63,6 +63,10 @@ document.addEventListener("DOMContentLoaded", () => {
   try { initCompassSensor(); } catch (e) { console.error("initCompassSensor error:", e); }
   try { initRemoteSession(); } catch (e) { console.error("initRemoteSession error:", e); }
   try { restoreActiveRouteState(); } catch (e) { console.error("restoreActiveRouteState error:", e); }
+  try { initCamReport(); } catch (e) { console.error("initCamReport error:", e); }
+  // v3.10.153: ?accel=1 = the GPS 0–100 timer (accel-timer.js is loaded only then: without the flag it costs nothing)
+  if (/[?&]accel=1(&|$)/.test(location.search)) loadAccelTimer();
+  window.__appBooted = true;   // index.html: the "იტვირთება… / ↻ ხელახლა" screen is no longer needed
 });
 
 // Clean ?key= from browser address bar immediately (prevents leaking in Referer)
@@ -142,7 +146,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.152";
+const APP_VERSION = "3.10.153";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -1141,6 +1145,8 @@ function initGeolocation() {
 
       updateVehicleMarker(lat, lng, rawHeading, speed, coords.accuracy);
       checkSpeedCameras({ lat, lng }, speed);
+      // v3.10.153 ?accel=1 only: the raw speed (not rounded) and the fix's own time stamp
+      if (window.__accelHook) window.__accelHook({ t: position.timestamp || Date.now(), kmh: typeof coords.speed === "number" && isFinite(coords.speed) ? coords.speed * 3.6 : speed, lat, lng });
       fetchWeatherForPos(lat, lng);
 
       if (routingEngine && routingEngine.isNavigating) {
@@ -2457,6 +2463,68 @@ function getOrGenerateSessionCode() {
   }
   window.__remoteCode = currentSessionCode;   // v3.10.117: gmap.js asks the server for a trip planned on the phone
   return currentSessionCode;
+}
+
+/** v3.10.153: accel-timer.js on demand (?accel=1 only). */
+function loadAccelTimer() {
+  if (window.AccelTimer) { window.AccelTimer.mount(); return; }
+  const s = document.createElement("script");
+  s.src = "accel-timer.js?v=" + APP_VERSION;
+  s.onload = () => { try { window.AccelTimer.mount(); } catch (e) { console.warn("accel timer:", e); } };
+  document.head.appendChild(s);
+}
+
+// v3.10.153: "📷 კამერა აქ" - one tap stores this GPS point, heading and speed as a camera report (POST /api/camera-report).
+// The owner confirms or deletes it in the devices panel; only then does it warn. Without a connection the report waits in
+// localStorage (at most 20) and goes with the next start or the next tap.
+const CAMREP_QUEUE = "tesla_nav_camrep_queue";
+let camRepLastAt = 0;
+function camRepQueue() {
+  try { const q = JSON.parse(localStorage.getItem(CAMREP_QUEUE) || "[]"); return Array.isArray(q) ? q : []; } catch (_) { return []; }
+}
+function camRepSaveQueue(q) {
+  try { if (q.length) localStorage.setItem(CAMREP_QUEUE, JSON.stringify(q.slice(-20))); else localStorage.removeItem(CAMREP_QUEUE); } catch (_) {}
+}
+/** { ok, j } when stored, { drop, j } when the server refused it for good (bad point, daily limit), throws on a network error / 5xx. */
+async function camRepSend(r) {
+  const res = await fetch("/api/camera-report", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(r) });
+  const j = await res.json().catch(() => ({}));
+  if (res.ok) return { ok: true, j };
+  if (res.status >= 500) throw new Error("HTTP " + res.status);
+  return { drop: true, j };
+}
+async function camRepFlush() {
+  const q = camRepQueue();
+  if (!q.length) return;
+  const left = [];
+  for (const r of q) { try { await camRepSend(r); } catch (_) { left.push(r); } }
+  camRepSaveQueue(left);
+}
+function initCamReport() {
+  const btn = document.getElementById("btn-cam-report");
+  if (!btn) return;
+  if (/[?&]camreport=0(&|$)/.test(location.search)) { btn.hidden = true; return; }
+  afterFirstPicture(() => setTimeout(camRepFlush, 20000));
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const now = Date.now();
+    if (now - camRepLastAt < 8000) { showToast("📷 უკვე მოინიშნა", "info", 1500); return; }
+    if (!(window.__lastGpsAt && now - window.__lastGpsAt < 5000)) { showToast("📷 GPS არ არის: კამერა ვერ მოინიშნა", "error", 2500); return; }
+    camRepLastAt = now;
+    const fixes = window.__dbg && window.__dbg.fixes, f = fixes && fixes[fixes.length - 1];
+    const r = { lat: currentPos.lat, lon: currentPos.lng, dir: currentSpeedKmh >= 5 ? Math.round(lastKnownValidHeading || 0) : null, spd: currentSpeedKmh, acc: f && f.acc != null ? Math.round(f.acc) : null };
+    btn.classList.add("sent");
+    setTimeout(() => btn.classList.remove("sent"), 2500);
+    try {
+      const out = await camRepSend(r);
+      if (out.ok) showToast(out.j.merged ? "📷 კამერა მოინიშნა (×" + out.j.n + ")" : "📷 კამერა მოინიშნა: დაადასტურე პარამეტრებში", "success", 2500);
+      else showToast(out.j.error === "too-many" ? "📷 დღის ლიმიტი ამოიწურა" : "📷 ვერ მოინიშნა", "error", 2500);
+      camRepFlush();
+    } catch (_) {
+      const q = camRepQueue(); q.push(r); camRepSaveQueue(q);
+      showToast("📷 კავშირი არ არის: შევინახე, მოგვიანებით გაიგზავნება", "info", 2500);
+    }
+  });
 }
 
 /** v3.10.137 (perf audit Q6): qrcode.min.js on demand (still precached by the service worker for offline use). */

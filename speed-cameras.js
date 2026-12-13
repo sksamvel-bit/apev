@@ -105,9 +105,10 @@
       if (opts.autoLoad !== false) this.load();
     }
 
-    async load() {
+    /** opts.fresh (v3.10.153): skip the browser's 1 h cache, after the owner confirmed a "📷 კამერა აქ" report. */
+    async load(opts) {
       try {
-        const r = await this.fetchFn("/api/cameras", { cache: "default" });
+        const r = await this.fetchFn("/api/cameras", { cache: opts && opts.fresh ? "no-cache" : "default" });
         if (!r.ok) throw new Error("HTTP " + r.status);
         const j = await r.json();
         this.cameras = Array.isArray(j.cameras) ? j.cameras : [];
