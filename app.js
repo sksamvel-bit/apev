@@ -160,7 +160,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.157";
+const APP_VERSION = "3.10.158";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -1239,6 +1239,9 @@ setInterval(() => {
     if (!pt) return;
     window.__tunnel = true;
     updateVehicleMarker(pt.lat, pt.lng, pt.heading, tunnelRun.kmh, null);
+    // v3.10.158 (audit #2): a guessed point is not a GPS fix: forget it for the jump filter, or the first real fix after the
+    // tunnel looks like a jump, gets 85 % smoothing, and the arrow stayed 95-140 m behind at 60-90 km/h (it never caught up)
+    lastGpsPos = null;
     re.deadReckoning = true;   // no arrival / stop "reached" from a guessed position
     try { re.updateVehiclePosition({ lat: pt.lat, lng: pt.lng }, tunnelRun.kmh, pt.heading); } finally { re.deadReckoning = false; }
   } catch (_) {} finally { if (!tunnelRun) window.__tunnel = false; }
@@ -1248,8 +1251,10 @@ async function fetchWeatherForPos(lat, lng) {
   if (!weatherEngine) return;
   const data = await weatherEngine.fetchWeather(lat, lng);
   if (data) {
-    document.getElementById("weather-icon").textContent = data.icon;
-    document.getElementById("weather-temp").textContent = `${data.temp}°C`;
+    // v3.10.158: called on every fix; write only when the text changes (each write invalidates style on the MCU)
+    const wi = document.getElementById("weather-icon"), wt = document.getElementById("weather-temp"), tt = `${data.temp}°C`;
+    if (wi.textContent !== data.icon) wi.textContent = data.icon;
+    if (wt.textContent !== tt) wt.textContent = tt;
     // v3.10.59: rain / snow within 2 hours, road ice at +3 °C or below (once per episode; the toast shows in Google mode too)
     for (const a of weatherEngine.alertsFor(data)) {
       showToast(({ rain: "🌧️ ", snow: "🌨️ ", wind: "💨 ", fog: "🌫️ " }[a.kind] || "🧊 ") + a.text.replace(/^ყურადღება, /, ""), "info", 6000);
@@ -1265,6 +1270,7 @@ let cachedSpeedValEl = null;
 let cachedCarIconEl = null;
 let lastGpsPos = null;
 let lastGpsTime = 0;
+let gpsJumpRun = 0;   // v3.10.158: fixes in a row held back by the jump filter
 let lastHeadingFixPos = null;
 let lastKnownValidHeading = (() => {
   const saved = parseFloat(localStorage.getItem("tesla_nav_saved_heading"));
@@ -1300,9 +1306,15 @@ function updateVehicleMarker(lat, lng, headingDeg, speedKmh, accuracyMeters = nu
     const dt = Math.max(0.2, (now - lastGpsTime) / 1000);
     const dMeters = routingEngine ? routingEngine.haversineMeters(lastGpsPos.lat, lastGpsPos.lng, lat, lng) : 0;
     // If impossible speed (> 270 km/h) or crazy glitch, apply heavy smoothing
-    if (dMeters / dt > 75 && dMeters > 50) {
+    // v3.10.158 (audit #2): the smoothed point becomes the next "last" point, so a real jump kept looking like a jump and the
+    // lag settled at about 5.7 x the speed per second. A jump that is still there after 3 fixes is real: take the GPS as it is.
+    if (!(dMeters / dt > 75 && dMeters > 50)) gpsJumpRun = 0;
+    if (dMeters / dt > 75 && dMeters > 50 && gpsJumpRun < 3) {
+      gpsJumpRun++;
       lat = lastGpsPos.lat * 0.85 + lat * 0.15;
       lng = lastGpsPos.lng * 0.85 + lng * 0.15;
+    } else if (dMeters / dt > 75 && dMeters > 50) {
+      gpsJumpRun = 0;
     } else if (dMeters > 0.4) {
       // Gentle smoothing for clean motion (80% new, 20% previous)
       lat = lastGpsPos.lat * 0.20 + lat * 0.80;
@@ -1460,7 +1472,7 @@ function updateVehicleMarker(lat, lng, headingDeg, speedKmh, accuracyMeters = nu
   }
 
   // Dynamic Road Speed Limit & Overspeed Alert
-  if (window.speedLimitEngine && !startupQuiet) {   // v3.10.144 (Q4): no Overpass fetch before Google's first picture
+  if (window.speedLimitEngine && !startupQuiet && !window.__tunnel) {   // v3.10.158: no limit check / alarm at a guessed tunnel point   // v3.10.144 (Q4): no Overpass fetch before Google's first picture
     window.speedLimitEngine.update(lat, lng, speedKmh, currentHeading);
   }
 
@@ -1823,7 +1835,8 @@ async function startNavigation(destLatLng, destName = "დანიშნულ�
     const previewCard = document.getElementById("route-preview-card");
     if (previewCard) previewCard.classList.remove("active");
 
-    await routingEngine.calculateRoute(currentPos, destLatLng, true, via && via.length ? { via } : {});
+    const started = await routingEngine.calculateRoute(currentPos, destLatLng, true, via && via.length ? { via } : {});
+    if (!started) return;   // v3.10.158: replaced by a newer route / cancelled while it was on its way
     setFollowCarMode(true);
 
     if (saveState) {

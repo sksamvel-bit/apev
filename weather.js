@@ -71,13 +71,30 @@ class WeatherEngine {
       }
     }
 
+    // v3.10.158 (audit #4): it is called on every GPS fix, so one request at a time, and after a failure (no network, 429,
+    // bad answer) wait 1, 2, 4 ... 10 min before trying again (it used to retry every second while the network was down).
+    if (this._inflight) return this._inflight;
+    if (now < (this._retryAt || 0)) return this.cachedData;
+    this._inflight = this._fetchNow(lat, lng, now).then((d) => {
+      if (d) { this._fails = 0; this._retryAt = 0; }
+      else { this._fails = (this._fails || 0) + 1; this._retryAt = Date.now() + Math.min(600000, 60000 * Math.pow(2, this._fails - 1)); }
+      return d || this.cachedData;
+    }).finally(() => { this._inflight = null; });
+    return this._inflight;
+  }
+
+  async _fetchNow(lat, lng, now) {
+    let timer = null;
     try {
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      if (ac) timer = setTimeout(() => ac.abort(), 15000);   // a hanging request on a weak signal must not stay open
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,visibility,precipitation&minutely_15=precipitation,weather_code&forecast_minutely_15=9&timezone=auto`;
-      const res = await this.fetchFn(url);
+      const res = await this.fetchFn(url, ac ? { signal: ac.signal } : undefined);
       if (!res.ok) return null;
 
       const data = await res.json();
-      const curr = data.current;
+      const curr = data && data.current;
+      if (!curr) return null;
       const condition = this.getWeatherIconAndText(curr.weather_code);
 
       this.cachedData = {
@@ -101,6 +118,8 @@ class WeatherEngine {
     } catch (e) {
       console.warn("Weather fetch notice:", e.message);
       return null;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

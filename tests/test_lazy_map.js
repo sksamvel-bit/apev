@@ -20,7 +20,7 @@ ok(app.includes('s.src = "maplibre-gl.js?v=" + APP_VERSION;'), 'app.js loads Map
 ok(/function ourMapCanWait\(\)[\s\S]{0,200}gmap-loading[\s\S]{0,200}mainMapIsGoogle/.test(app), 'deferring follows the start logo rule (body.gmap-loading) and the chosen main map');
 ok(/if \(!map\) await ensureOurMap\(\);[^\n]*\n\s*if \(map\) destMarker = createDestMarker/.test(app), 'a route preview on our map builds the map first');
 ok(app.includes('await ensureOurMap();   // v3.10.144: our map may not exist yet'), 'the rotation test of our map builds it first; the Google test does not need it');
-ok(app.includes('if (window.speedLimitEngine && !startupQuiet)'), 'no Overpass speed-limit fetch before the first Google picture');
+ok(app.includes('if (window.speedLimitEngine && !startupQuiet && !window.__tunnel)'), 'no Overpass speed-limit fetch before the first Google picture');
 ok(app.includes('{ later: afterFirstPicture }') && app.includes('afterFirstPicture(() => camerasEngine.load())'), 'chargers and cameras download after the first Google picture');
 
 // --- afterFirstPicture + ensureOurMap behaviour (cut out of app.js, run with stubs) ---

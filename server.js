@@ -2422,6 +2422,13 @@ const server = http.createServer((req, res) => {
 
   // API Endpoint: /api/session/listen (SSE endpoint for Tesla car screen)
   if (pathname === '/api/session/listen') {
+    // v3.10.158 (audit #1): only a signed-in car may open a listening session. A listening code opens the PIN gate for the
+    // phone (search, maps link, Google key + search permits), so a stranger with a self-made code could read the Google key.
+    if (RAW_PINS.length > 0 && !isAuthenticated(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
     const code = (urlObj.searchParams.get('code') || '').toUpperCase().trim();
     if (!CODE_RE.test(code)) {
       res.writeHead(400, { 'Content-Type': 'application/json' });

@@ -7,6 +7,7 @@
 class RoutingEngine {
   constructor(map, trafficEngine, trafficSignalsEngine, speechAssistant, batteryEngine) {
     this.map = map;
+    this._routeGen = 0;   // v3.10.158: bumped by every route request, GO and cancel (stale answers are dropped)
     this.trafficEngine = trafficEngine;
     this.trafficSignalsEngine = trafficSignalsEngine;
     this.speech = speechAssistant;
@@ -133,6 +134,9 @@ class RoutingEngine {
     if (!start || !end) {
       throw new Error("არასწორი კოორდინატები");
     }
+    // v3.10.158 (audit #3): a newer request, GO, or a cancel makes this answer stale: it must not replace that state
+    // (a late reroute brought a cancelled trip back; a late "add a stop" answer stopped the trip GO had just started).
+    const gen = ++this._routeGen;
 
     // Alternatives only for a preview (not while driving / rerouting: those must be fast and unambiguous)
     // v3.10.156: stops on the way (a charger): [{ lat, lng, name }]; OSRM gives no alternatives for more than two points
@@ -177,6 +181,7 @@ class RoutingEngine {
       }
     }
 
+    if (gen !== this._routeGen) return null;   // stale: callers treat null as "nothing to do"
     if (!data || !data.routes || data.routes.length === 0) {
       throw lastError || new Error("მარშრუტი ვერ მოიძებნა");
     }
@@ -548,6 +553,7 @@ class RoutingEngine {
   }
 
   startNavigation(silent = false) {
+    this._routeGen = (this._routeGen || 0) + 1;   // v3.10.158: GO wins over a route answer still on its way
     this.clearAlternatives(); // driving: only the chosen route stays on the map (fewer layers/markers on the MCU2)
     const wasNav = this.isNavigating;
     this.isNavigating = true;
@@ -712,7 +718,9 @@ class RoutingEngine {
       const cf = typeof window !== "undefined" ? window.__carFix : null;   // heading only when moving (a parked GPS heading is noise)
       const heading = cf && typeof cf.headingDeg === "number" && isFinite(cf.headingDeg) && cf.speedMs > 3 ? cf.headingDeg : null;
       const via = ((this.activeRoute && this.activeRoute.via) || []).filter((v) => !v.done);   // stops not reached yet stay
-      try { await this.calculateRoute(currentLatLng, dest, true, { fit: false, silent: true, heading, via }); } finally { this._navQuiet = false; }
+      let fresh = null;
+      try { fresh = await this.calculateRoute(currentLatLng, dest, true, { fit: false, silent: true, heading, via }); } finally { this._navQuiet = false; }
+      if (!fresh) return;   // v3.10.158: cancelled or replaced while the reroute was on its way
       this.emitNav("reroute", { from: currentLatLng, durSec: this.activeRoute && this.activeRoute.durationSeconds });
     } catch (err) {
       console.warn("Auto-reroute failed (old route kept):", err);
@@ -868,6 +876,7 @@ class RoutingEngine {
   }
 
   clearRoute() {
+    this._routeGen = (this._routeGen || 0) + 1;   // v3.10.158: a cancel wins over a route answer still on its way
     if (this.isNavigating && !this._navQuiet) this.emitNav("stop");   // a reroute replaces the route: same trip, no stop/start
     this.isNavigating = false;
     this.offRouteStrikes = 0;

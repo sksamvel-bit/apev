@@ -141,6 +141,12 @@ async function up() { for (let i = 0; i < 50; i++) { await wait(200); if ((await
   const link = encodeURIComponent('https://maps.google.com/?q=41.7,44.8');
   ok((await req('GET', '/api/search?q=a')).status === 401, 'search without PIN or session code: 401 (no longer an open proxy)');
   ok((await req('GET', '/api/maps-link?url=' + link + '&code=' + CODE)).status === 401, 'maps link with a code no car listens on: 401');
+  // v3.10.158 (audit #1): a stranger can no longer open a listening session with a self-made code (it opened the gate to the Google key)
+  const FAKE = 'ATTACKER0000CODE';
+  const fake = await new Promise((r) => { const q = http.get({ host: '127.0.0.1', port: PORT, path: '/api/session/listen?code=' + FAKE }, (rs) => { r(rs.statusCode); rs.destroy(); }); q.on('error', () => r(0)); });
+  ok(fake === 401, 'listen without a PIN: 401');
+  ok((await req('GET', '/api/gmaps-config?code=' + FAKE)).status === 401, 'gmaps-config with a self-made code: still 401 (no Google key)');
+  ok((await req('GET', '/api/google-permit?sku=autocomplete&code=' + FAKE)).status === 401, 'google-permit with a self-made code: 401');
   const sse = http.get({ host: '127.0.0.1', port: PORT, path: '/api/session/listen?code=' + CODE, headers: { Cookie: 'tesla_auth=' + L2 } });
   sse.on('error', () => {});
   await wait(300);

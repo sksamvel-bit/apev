@@ -33,6 +33,23 @@ const eng = new W.WeatherEngine({ fetchFn: async () => ({ ok: true, json: async 
   eng.alertsFor({ temp: 8, tempExact: 8, precip: null }, t0 + 120 * 60000);
   ok(eng.alertsFor({ temp: 1, tempExact: 1, precip: null }, t0 + 180 * 60000).map((a) => a.kind).join() === 'ice', 'ice again after the air was warm in between');
   ok(eng.alertsFor(null).length === 0, 'no data: nothing');
+  // v3.10.158 (audit #4): called on every GPS fix: one request at a time, and no retry every second after a failure
+  let calls = 0, release = null;
+  const slow = new W.WeatherEngine({ fetchFn: () => { calls++; return new Promise((r) => { release = r; }); } });
+  const ps = [1, 2, 3, 4, 5].map(() => slow.fetchWeather(41.7, 44.8));
+  ok(calls === 1, '5 fixes while the first request is pending: 1 request (was 5)');
+  release({ ok: true, json: async () => meteo({}, [0, 0, 0, 0, 0, 0, 0, 0, 0], [3, 3, 3, 3, 3, 3, 3, 3, 3], 10) });
+  const got = await Promise.all(ps);
+  ok(got.every((g) => g && g.temp === 10), 'all of them get the one answer');
+  let down = 0;
+  const off = new W.WeatherEngine({ fetchFn: async () => { down++; throw new Error('offline'); } });
+  for (let i = 0; i < 10; i++) await off.fetchWeather(41.7, 44.8);
+  ok(down === 1, '10 fixes with no network: 1 request, then a pause (was 10)');
+  off._retryAt = Date.now() - 1;
+  await off.fetchWeather(41.7, 44.8);
+  ok(down === 2 && off._retryAt - Date.now() > 110000, 'after the pause it tries again, and the next pause is longer (2 min)');
+  const bad = new W.WeatherEngine({ fetchFn: async () => ({ ok: true, json: async () => ({}) }) });
+  ok((await bad.fetchWeather(41.7, 44.8)) === null && bad._retryAt > Date.now(), 'an answer without "current" is a failure, not a crash');
   process.exitCode = fails ? 1 : 0;
   console.log(fails ? fails + ' weather tests FAILED' : 'weather tests passed');
 })();
