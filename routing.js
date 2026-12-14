@@ -289,6 +289,16 @@ class RoutingEngine {
       const el = document.createElement("div");
       el.className = "route-alt-label";
       el.textContent = mins + " წთ" + (diff !== 0 ? " (" + (diff > 0 ? "+" : "") + diff + ")" : "");
+      // v3.10.157 (74): "+3 წთ · −6 კმ · 2 ნაკლები 📷" against the chosen route (cameras within 30 m of each line)
+      const NE = typeof window !== "undefined" && window.NavExtras;
+      if (NE && NE.altLabel) {
+        try {
+          const cams = (window.camerasEngine && window.camerasEngine.cameras) || [];
+          const ll = (g) => g.coordinates.map((c) => [c[1], c[0]]);
+          if (best._cams == null) best._cams = NE.countNear(ll(best.geometry), cams, 30);
+          el.textContent = NE.altLabel({ durSec: r.duration, distM: r.distance, cams: NE.countNear(ll(r.geometry), cams, 30) }, { durSec: best.duration, distM: best.distance, cams: best._cams });
+        } catch (_) {}
+      }
       el.addEventListener("click", (ev) => { ev.stopPropagation(); this.selectAlternative(k); });
       try { this.altMarkers.push(new maplibregl.Marker({ element: el }).setLngLat(labelPos[k]).addTo(this.map)); } catch (_) {}
     });
@@ -655,6 +665,7 @@ class RoutingEngine {
       if (this.onArrival) this.onArrival();
     }
 
+    this._hudKmh = speedKmh;   // v3.10.157 (61): the "turn now" distance depends on the speed
     this.updateManeuverHUD(step, distToManeuver);
     this.announceApproach(step, idx, distToManeuver, speedKmh);
     try { this.checkCurve(progress, speedKmh); } catch (_) {}   // v3.10.156
@@ -807,15 +818,19 @@ class RoutingEngine {
       try { step.atSignal = this.trafficSignalsEngine.signalNear(step.location[0], step.location[1], 30); } catch (_) {}
     }
     if (this.onManeuverUpdate && step) {
-      let formattedDist = distMeters > 950
+      // v3.10.157 (60): stepped (0.1 km / 50 m / 10 m), so the digits change less often while the driver glances at them
+      const NE = typeof window !== "undefined" && window.NavExtras;
+      let formattedDist = NE && NE.stepDist ? NE.stepDist(distMeters) : (distMeters > 950
         ? `${(distMeters / 1000).toFixed(1)} კმ`
-        : `${distMeters} მ`;
+        : `${distMeters} მ`);
 
       this.onManeuverUpdate({
         instruction: step.instruction,
         streetName: RoutingEngine.hudStreet(step),
         distanceStr: formattedDist,
         icon: step.icon,
+        distM: distMeters,
+        kmh: this._hudKmh || 0,
         lanes: distMeters < 1000 ? this.getLaneGuidance(step.icon, step) : []   // v3.10.155: only on the approach
       });
     }

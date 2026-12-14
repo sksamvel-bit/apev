@@ -2576,3 +2576,73 @@ a.devices-btn { display: inline-flex; align-items: center; justify-content: cent
 .walk-card { position: fixed; left: 16px; bottom: 100px; z-index: 965; padding: 10px; border-radius: 16px; background: rgba(14, 18, 26, 0.98); border: 1px solid rgba(255, 255, 255, 0.2); color: #fff; display: flex; flex-direction: column; align-items: center; gap: 8px; box-shadow: var(--shadow-card); }
 .walk-title { font-weight: 800; font-size: 0.95rem; }
 .walk-qr { background: #fff; padding: 6px; border-radius: 10px; }
+
+/* ===================== v3.10.157 (ideas 56-84) ?look157=0 switches all of it off: no animation, no blur, nothing per frame ===================== */
+/* 56: over the limit, also in Lite (where animations are off): a red disc with white digits, the speed number red */
+html:not(.no157) .speed-limit-badge.speeding { background: #dc2626; color: #ffffff; border-color: #7f1d1d; }
+html:not(.no157) .car-hud-stats.overspeed .speed-value { color: #f87171; }
+/* 58: the safety prompt as an icon + word for 1.5 s (also when the voice is muted), above the speed, never on the turn card */
+.alert-bar { position: fixed; left: 50%; bottom: 128px; transform: translateX(-50%); z-index: 1001; display: none; padding: 8px 18px; border-radius: 12px;
+  background: #7f1d1d; border: 2px solid #f87171; color: #ffffff; font-size: 1.15rem; font-weight: 800; white-space: nowrap; pointer-events: none; }
+.alert-bar.show { display: block; }
+/* 59: the "warning" type had no style (it looked like a plain note); while navigating the toast goes below, off the turn card */
+html:not(.no157) .tesla-toast.warning { border-color: rgba(245, 158, 11, 0.6); color: #fde68a; background: rgba(40, 28, 8, 0.96); }
+html:not(.no157) .tesla-toast-container.nav-mode { top: auto; bottom: 86px; left: auto; right: 90px; transform: none; max-width: 400px; }
+/* 60: digits that do not jump about while they change */
+html:not(.no157) .maneuver-distance, html:not(.no157) .summary-inline-val, html:not(.no157) #gmap-nav-dist, html:not(.no157) .gmap-eta-time, html:not(.no157) .gmap-eta-rest { font-variant-numeric: tabular-nums; }
+/* 61: "turn now": a brighter card, the street line gives way to a bar emptying towards the turn (set per GPS fix) */
+html:not(.no157) .nav-hud-card.turn-now { border-color: #38bdf8; background: rgba(8, 47, 73, 0.97); }
+html:not(.no157) .nav-hud-card.turn-now .maneuver-distance { color: #ffffff; }
+html:not(.no157) .nav-hud-card.turn-now .maneuver-road-name { display: none; }
+.turn-now-bar { display: none; height: 6px; margin-top: 4px; border-radius: 3px; background: rgba(255, 255, 255, 0.15); overflow: hidden; }
+.turn-now-bar i { display: block; height: 100%; background: #38bdf8; transform-origin: left center; }
+.nav-hud-card.turn-now .turn-now-bar { display: block; }
+html:not(.no157) #gmap-nav.turn-now { background: #15803d; outline: 2px solid #bbf7d0; }
+/* 62: no fresh GPS fix for 5 s while moving: the numbers fade and get a "~" */
+html:not(.no157).gps-stale .maneuver-distance, html:not(.no157).gps-stale .summary-inline-val, html:not(.no157).gps-stale #gmap-nav-dist, html:not(.no157).gps-stale .gmap-eta-time { opacity: 0.55; }
+html:not(.no157).gps-stale .maneuver-distance::before, html:not(.no157).gps-stale #summary-eta::before, html:not(.no157).gps-stale #gmap-nav-dist::before { content: "~"; }
+html:not(.no157).gps-stale .hud-lane-guidance { opacity: 0.45; }
+/* 63: NAV_STANDARDS S2/S3: secondary text on the turn card at least 0.95 rem, the ETA label readable (#94a3b8 on the card) */
+html:not(.no157) .maneuver-road-name, html:not(.no157) .traffic-signal-alert, html:not(.no157) #nav-hud .hud-battery-row { font-size: 0.95rem; }
+html:not(.no157) .summary-eta-label { color: #94a3b8; font-size: 0.8rem; }
+/* 64: at night the HUD is dimmer (the white limit disc was the brightest thing on the screen) */
+html:not(.no157) body.night-mode-active .speed-limit-badge:not(.speeding), html:not(.no157).gmap-dim .speed-limit-badge:not(.speeding) { background: #d1d5db; }
+html:not(.no157) body.night-mode-active .maneuver-icon-box svg { fill: #e5e7eb; }
+html:not(.no157).gmap-dim #gmap-nav:not(.turn-now) { background: #0b3d26; }
+/* 65: "↩ continue" for 6 s after ✕ */
+.nav-resume-btn { position: fixed; top: 60px; left: 12px; z-index: 1002; min-height: 48px; padding: 0 18px; border-radius: 12px; border: 2px solid #38bdf8;
+  background: #0c4a6e; color: #ffffff; font-size: 1rem; font-weight: 800; max-width: 330px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-resume-btn[hidden] { display: none; }
+/* 66: the next turn in an open window's header */
+.modal-nav-chip { margin-left: auto; margin-right: 10px; padding: 4px 10px; border-radius: 8px; background: #0c4a6e; color: #e0f2fe; font-weight: 800;
+  font-size: 0.95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.modal-nav-chip[hidden] { display: none; }
+/* 67: text size ა / ა+ / ა++ (turn card, ETA, speed only) */
+html.txt-l .maneuver-distance, html.txt-l #gmap-nav-dist { font-size: 1.6rem; }
+html.txt-l .maneuver-instruction, html.txt-l #gmap-nav-text, html.txt-l .summary-inline-val, html.txt-l .gmap-eta-rest { font-size: 1.08rem; }
+html.txt-l .speed-value { font-size: 1.9rem; }
+html.txt-xl .maneuver-distance, html.txt-xl #gmap-nav-dist { font-size: 1.85rem; }
+html.txt-xl .maneuver-instruction, html.txt-xl #gmap-nav-text, html.txt-xl .summary-inline-val, html.txt-xl .gmap-eta-rest { font-size: 1.2rem; }
+html.txt-xl .speed-value { font-size: 2.2rem; }
+html.txt-xl .gmap-eta-time { font-size: 1.35rem; }
+.txt-size-row { display: flex; gap: 6px; }
+.txt-size-btn { flex: 1; min-height: 44px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.2); background: transparent; color: #e2e8f0; font-weight: 800; }
+.txt-size-btn[data-size="l"] { font-size: 1.1rem; }
+.txt-size-btn[data-size="xl"] { font-size: 1.3rem; }
+.txt-size-btn.active { border-color: #38bdf8; background: rgba(56, 189, 248, 0.18); color: #ffffff; }
+/* 70, 72: bumps / railway / school / crossing on our map's turn card */
+.hazard-alert { display: none; white-space: pre-line; padding: 5px 8px; border-radius: 8px; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #fecaca; font-size: 0.95rem; font-weight: 700; }
+.hazard-alert.active { display: block; }
+/* 74, 77, 81 */
+.preview-brief { color: #e2e8f0; }
+.plan-mode-btn { background: transparent; border: 1px solid #f59e0b; color: #fde68a; }
+/* 75: star / delete on a recent search row */
+.search-item-tool { flex: 0 0 auto; min-width: 44px; min-height: 44px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, 0.06); color: #fde68a; font-size: 1.1rem; }
+.search-item-tool:active { background: rgba(255, 255, 255, 0.2); }
+/* v3.10.157: the preview card never runs off the 601 px screen: it scrolls inside, GO / cancel stay pinned at its bottom */
+html:not(.no157) .route-preview-card { max-height: calc(100vh - 84px); overflow-y: auto; scrollbar-width: none; }
+html:not(.no157) .route-preview-card .preview-actions-row { position: sticky; bottom: -16px; margin-bottom: -16px; padding-bottom: 16px; background: rgba(14, 18, 26, 0.98); z-index: 1; }
+html:not(.no157) .preview-charger-row { flex-wrap: wrap; }
+html:not(.no157) .preview-charger-row span { flex: 1 1 100%; }
+#input-backseat { width: 24px; height: 24px; vertical-align: middle; }

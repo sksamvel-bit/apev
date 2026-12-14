@@ -1263,15 +1263,22 @@
     const eng = window.trafficSignalsEngine;
     let list = [];
     if (S.navigating && eng && typeof eng.findUpcomingHazards === "function") { try { list = eng.findUpcomingHazards(pos, headingDeg, routeLatLngs()) || []; } catch (_) { list = []; } }
-    el.textContent = list.map(hazardLine).join("\n");
+    // v3.10.157 (70, 72): a school only in school hours; a pedestrian crossing only in the dark above 30 km/h
+    const NE = typeof window !== "undefined" && window.NavExtras;
+    if (NE && NE.filterHazards) {
+      const dark = !!S.night || S.look === "dark" || (typeof document !== "undefined" && document.body.classList.contains("night-mode-active"));
+      list = NE.filterHazards(list, { kmh: S.lastKmh || 0, dark, xwalk: !/[?&]xwalk=0(&|$)/.test(location.search) });
+    }
+    el.textContent = list.map((h) => (h.kind === "xwalk" && NE ? NE.hazardText(h) : hazardLine(h))).join("\n");
     el.classList.toggle("show", list.length > 0);
     if (!S.hazSaid || S.hazSaid.size > 300) S.hazSaid = new Set();
     for (const h of list) {
       const k = h.kind + h.lat.toFixed(5) + "," + h.lon.toFixed(5);
       if (S.hazSaid.has(k) || (h.kind === "bump" && h.distanceMeters > 120)) continue;
+      if (h.kind === "bump" && (S.lastKmh || 0) < 25) continue;   // v3.10.157 (71): no chime for a bump crawled over
       S.hazSaid.add(k);
       if (h.kind === "bump") { try { if (window.speechAssistant) window.speechAssistant.playChime("alert"); } catch (_) {} }
-      else speak(h.kind === "rail" ? "ყურადღება, რკინიგზის გადასასვლელი" : "ყურადღება, სკოლის ზონა, შეანელეთ");
+      else speak(h.kind === "rail" ? "ყურადღება, რკინიგზის გადასასვლელი" : h.kind === "xwalk" ? "ყურადღება, ქვეითთა გადასასვლელი" : "ყურადღება, სკოლის ზონა, შეანელეთ");
     }
   }
 
@@ -1653,7 +1660,7 @@
     // v3.10.145: traffic only on the chosen route (Yandex-style), instead of the whole-map traffic layer that costs the MCU2
     // 30-50 % fps: a few short lines drawn once, each hidden once the car has passed it
     S.jamLines = (sel.speeds || []).map((x) => {
-      const line = new Polyline({ path: sel.coords.slice(x.s, x.e + 1), map: S.map, strokeColor: x.speed === "TRAFFIC_JAM" ? "#d93025" : "#f29900", strokeOpacity: 0.9, strokeWeight: 6, zIndex: 12, clickable: false });
+      const line = new Polyline({ path: sel.coords.slice(x.s, x.e + 1), map: S.map, strokeColor: x.speed === "TRAFFIC_JAM" ? "#d93025" : "#f29900", strokeOpacity: 0.9, strokeWeight: x.speed === "TRAFFIC_JAM" ? 9 : 6, zIndex: 12, clickable: false });
       S.routeLines.push(line);
       return { line, s: x.s, e: x.e };
     });
@@ -1720,8 +1727,15 @@
     const st = rt.steps[S.stepIdx];
     let d = S.carPos ? meters(S.carPos, st.loc) : st.distanceM;
     if (onRoute) d = distToStep(d, rt.stepAlong[S.stepIdx], S.carAlong);
-    $("gmap-nav-dist").textContent = fmtDist(d);
+    // v3.10.157 (60, 61): stepped distance; "turn now" (150 m, 300 m above 70 km/h) makes the banner brighter
+    const NE = typeof window !== "undefined" && window.NavExtras;
+    $("gmap-nav-dist").textContent = NE && NE.stepDist ? NE.stepDist(d) : fmtDist(d);
     $("gmap-nav-text").textContent = st.text;
+    {
+      const lim = NE && NE.turnNowM ? NE.turnNowM(S.lastKmh || 0) : 150;
+      const now = d <= lim && !!st.maneuver && !/straight|depart|continue/i.test(st.maneuver);
+      if (nav.classList.contains("turn-now") !== now) nav.classList.toggle("turn-now", now);
+    }
     const icon = $("gmap-nav-icon");
     if (icon && icon.getAttribute("data-m") !== st.maneuver) {
       icon.setAttribute("data-m", st.maneuver);
@@ -1806,7 +1820,7 @@
     const min = Math.round(b.gainSec / 60);
     S.betterOffer = b;
     if (S.betterLine) S.betterLine.setMap(null);
-    S.betterLine = new S.g.maps.Polyline({ path: b.route.coords, map: S.map, strokeColor: "#22c55e", strokeOpacity: 0.85, strokeWeight: 5, zIndex: 10, clickable: false });
+    S.betterLine = new S.g.maps.Polyline({ path: b.route.coords, map: S.map, strokeColor: "#e879f9", strokeOpacity: 0.9, strokeWeight: 6, zIndex: 10, clickable: false });   // v3.10.157 (57): magenta, not green (green / orange look alike to colour-blind eyes)
     let el = $("gmap-better");
     if (!el) {
       el = document.createElement("button");

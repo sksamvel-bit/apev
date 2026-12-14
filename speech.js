@@ -182,7 +182,21 @@ class SpeechAssistant {
    * @param {number} [prio] 1..3, see priorityOf
    */
   speak(text, prio) {
-    if (this.isMuted || !text) return;
+    if (!text) return;
+    // v3.10.157 (58): a safety prompt is also shown (icon + word, 1.5 s), even when the voice is off
+    const p0 = prio || SpeechAssistant.priorityOf(text);
+    if (p0 === 1 && typeof window !== "undefined" && window.NavExtras && typeof window.NavExtras.flash === "function" &&
+        !(text === this.lastFlash && Date.now() - (this.lastFlashAt || 0) < this.minIntervalMs)) {
+      this.lastFlash = text; this.lastFlashAt = Date.now();
+      try { window.NavExtras.flash(text); } catch (_) {}
+    }
+    if (this.isMuted) return;
+    // v3.10.157 (71): in town (< 50 km/h) at most one non-safety, non-turn line every 8 s
+    if (p0 === 3 && typeof window !== "undefined" && (window.currentSpeedKmhForLock || 0) < 50 &&
+        !/მოუხვიეთ|შეუხვიეთ|შემობრუნდით|გადაუხვიეთ|წრეზე|წრიდან|გამოდით|დარჩით|მარჯვნივ|მარცხნივ|პირდაპირ|მიხვედით/.test(text)) {
+      if (Date.now() - (this.lastInfoAt || 0) < 8000) return;
+      this.lastInfoAt = Date.now();
+    }
     // v3.10.156: "alerts only" (🔊 → ⚠️ → 🔇): only safety prompts (priority 1: cameras, speed, ice, lights, "ყურადღება")
     if (this.alertsOnly && (prio || SpeechAssistant.priorityOf(text)) > 1) return;
 

@@ -102,13 +102,13 @@
    * Power follows a typical Tesla taper (full to 40 %, down to ~42 % of peak at 80 %, ~15 % at 100 %), capped by the station and
    * the car (carKw). AC (≤ 22 kW) at most 11 kW (the car's on-board charger). An estimate: no BMS, no temperature.
    */
-  function chargeEstimate(socNow, target, usableKwh, stationKw, carKw = 170, priceText = "") {
+  function chargeEstimate(socNow, target, usableKwh, stationKw, carKw = 170, priceText = "", acMaxKw = 11) {
     if (!(usableKwh > 0) || !(stationKw > 0) || !(target > socNow)) return null;
     const ac = stationKw <= 22;
     let min = 0;
     for (let soc = Math.max(0, Math.floor(socNow)); soc < Math.min(100, target); soc++) {
       const curve = soc < 40 ? 1 : soc < 80 ? 1 - (soc - 40) * (0.58 / 40) : 0.42 - (soc - 80) * (0.27 / 20);
-      const kw = ac ? Math.min(stationKw, 11) : Math.max(5, Math.min(stationKw, carKw * curve));
+      const kw = ac ? Math.min(stationKw, acMaxKw > 0 ? acMaxKw : 11) : Math.max(5, Math.min(stationKw, carKw * curve));   // v3.10.157 (79, 80): US import ~7 kW
       min += (usableKwh / 100) / kw * 60;
     }
     const kwh = (target - socNow) / 100 * usableKwh / 0.92;
@@ -127,9 +127,13 @@
     const cfg = be.getModelConfig();
     const kw = parseFloat(String(st.power || "").replace(",", ".")) || 0;
     const target = kw <= 22 ? 100 : 80;
-    const e = chargeEstimate(be.currentSoC, target, cfg.usableKwh || cfg.batteryKwh, kw, carPeakKw(cfg), st.price);
+    const origin = (() => { try { return localStorage.getItem("tesla_nav_car_origin") || "eu"; } catch (_) { return "eu"; } })();
+    const acMax = origin === "us" ? 7 : 11;
+    const e = chargeEstimate(be.currentSoC, target, cfg.usableKwh || cfg.batteryKwh, kw, carPeakKw(cfg), st.price, acMax);
     if (!e) return "";
-    return "🔋 " + be.currentSoC + "→" + target + "%: ~" + e.kwh + " kWh · ~" + (e.min >= 90 ? (e.min / 60).toFixed(1) + " სთ" : e.min + " წთ") + (e.gel != null ? " · ~" + e.gel + " ₾" : "") + " (შეფასება)";
+    // v3.10.157 (79): AC shows the rate the car really takes, and whether one night (8 h) fills it
+    const acNote = kw <= 22 ? " · " + Math.min(kw, acMax) + " kW" + (e.min <= 480 ? " · ღამე საკმარისია" : "") : "";
+    return "🔋 " + be.currentSoC + "→" + target + "%: ~" + e.kwh + " kWh · ~" + (e.min >= 90 ? (e.min / 60).toFixed(1) + " სთ" : e.min + " წთ") + acNote + (e.gel != null ? " · ~" + e.gel + " ₾" : "") + " (შეფასება)";
   }
 
   /** v3.10.156 (37): the median ₾/kWh of the chargers that state a price (dachar / GeoCharge), or null. */
@@ -318,6 +322,13 @@
     const cond = conditionFactor(wx ? wx.tempExact : NaN, avgKmh, hw);
     const cal = typeof window.consumptionCalibration === "function" ? window.consumptionCalibration() : 1;   // v3.10.156 (39)
     if (cal !== 1) { cond.factor *= cal; cond.parts.cal = cal - 1; }
+    // v3.10.157 (82): roof box / bikes / trailer / passengers from the settings
+    const NE = window.NavExtras;
+    if (NE && NE.loadFactor) {
+      let ld = "", pax = 0; try { ld = localStorage.getItem("tesla_nav_load") || ""; pax = Number(localStorage.getItem("tesla_nav_pax")) || 0; } catch (_) {}
+      const lf = NE.loadFactor({ box: ld === "box", bikes: ld === "bikes-roof" ? "roof" : ld === "bikes-rear" ? "rear" : "", trailer: ld === "trailer", pax });
+      if (lf) { cond.factor += lf; cond.parts.load = lf; }
+    }
     if (extra || Math.abs(cond.factor - 1) >= 0.03) {
       const kwh = distKm * per100 / 100 * cond.factor + extra;
       const arrival = Math.round(be.currentSoC - kwh / usable * 100);
@@ -325,6 +336,7 @@
       if (c && c.up > 30) tags.push("⛰ +" + c.up + " მ");
       if (cond.parts.temp >= 0.05) tags.push("🌡 " + Math.round(wx.tempExact) + "°");
       if (Math.abs(cond.parts.wind) >= 0.04) tags.push("💨 " + (cond.parts.wind > 0 ? "საპირისპირო" : "ზურგის"));
+      if (cond.parts.load >= 0.05) tags.push("🧳 +" + Math.round(cond.parts.load * 100) + "%");
       if (kwhEl) {
         kwhEl.textContent = "⚡ ~" + kwh.toFixed(1) + " kWh" + (tags.length ? " " + tags.slice(0, 2).join(" ") : "");
         kwhEl.title = [c ? "აღმართი +" + c.up + " მ, დაღმართი −" + c.down + " მ" : "", "ტემპერატურა +" + Math.round(cond.parts.temp * 100) + "%", "სიჩქარე +" + Math.round(cond.parts.speed * 100) + "%", "ქარი " + Math.round(cond.parts.wind * 100) + "%"].filter(Boolean).join(", ");
@@ -378,7 +390,8 @@
         if (abroad) {
           const list = (window.chargersEngine && window.chargersEngine.chargers) || [];
           const last = lastChargerOnRoute(route.coordinates, list);
-          bEl.textContent = "🛂 საზღვარი: პასპორტი, ტექპასპორტი, მინდობილობა (თუ შენი არაა), დაზღვევა" + (last ? " · ⚡ ბოლო დამტენი: " + String(last.st.name || "").slice(0, 26) + ", " + last.alongKm + " კმ-ზე" : "");
+          const more = window.NavExtras && window.NavExtras.borderNotes ? window.NavExtras.borderNotes(addr) : "";   // v3.10.157 (84)
+          bEl.textContent = "🛂 საზღვარი: პასპორტი, ტექპასპორტი, მინდობილობა (თუ შენი არაა), დაზღვევა" + (last ? " · ⚡ ბოლო დამტენი: " + String(last.st.name || "").slice(0, 26) + ", " + last.alongKm + " კმ-ზე" : "") + (more ? " · " + more : "");
         }
       }
     }
@@ -392,15 +405,68 @@
       if (my !== token) return;
       if (w) { const t = passText(c.top, at, w); passEl.textContent = t.text; passEl.classList.toggle("bad", t.bad); passEl.hidden = false; }
     }
+    const allCh = (window.chargersEngine && window.chargersEngine.chargers) || [];
+    // v3.10.157 (74): the route in one line: cameras on it, live hazards, the climb, the turns
+    {
+      const bEl = document.getElementById("preview-brief");
+      if (bEl && NE && NE.briefing) {
+        const cams = (window.camerasEngine && window.camerasEngine.cameras) || [];
+        const haz = Array.isArray(window.__hazardsList) ? window.__hazardsList.filter((h) => !h.exp || h.exp > Date.now()) : [];
+        const re = window.routingEngine;
+        const txt = NE.briefing({ cams: NE.countNear(route.coordinates, cams, 30), haz: NE.countNear(route.coordinates, haz, 40), up: c ? c.up : 0, turns: NE.countTurns(re && re.steps) });
+        bEl.textContent = txt; bEl.hidden = !txt;
+      }
+    }
+    // v3.10.157 (81): stretches over 60 km without a fast charger near the route (e.g. Zugdidi -> Mestia)
+    {
+      const dEl = document.getElementById("preview-desert");
+      if (dEl && NE && NE.desertStretches) {
+        const ds = NE.desertStretches(route.coordinates, allCh, 60);
+        const w = ds.sort((a, b) => b.km - a.km)[0];
+        dEl.textContent = w ? "🏜 " + w.km + " კმ სწრაფი დამტენის გარეშე (" + w.fromKm + "–" + w.toKm + " კმ" + (w.fromName ? ", " + String(w.fromName).slice(0, 20) + "-დან" : "") + ")" : "";
+        dEl.hidden = !w;
+      }
+    }
     const arrivalSoC = route.batteryImpact ? route.batteryImpact.arrivalSoC : null;
-    if (!(arrivalSoC < 15) || !row || (route.via && route.via.length)) return;   // a route with a charging stop: no second offer
+    let target = 15; try { target = Number(localStorage.getItem("tesla_nav_arrive_target")) || 15; } catch (_) {}   // v3.10.157 (77)
+    if (!(arrivalSoC < target) || !row || (route.via && route.via.length)) return;   // a route with a charging stop: no second offer
     const CL = window.ChargerList, plug = CL && CL.savedPlug ? CL.savedPlug() : "all";   // v3.10.156: only stations that fit the car
-    const list = ((window.chargersEngine && window.chargersEngine.chargers) || []).filter((c) => !CL || !CL.plugOk || CL.plugOk(c.type, plug));
-    const s = suggestCharger(route.coordinates, list, be.currentSoC, usable, per100 * ((route.batteryImpact && route.batteryImpact.factor) || 1), extra);
-    const txt = document.getElementById("preview-charger-text");
-    if (!s) { if (txt) txt.textContent = "⚠️ ~" + arrivalSoC + "% ჩასვლისას: გზაზე დამტენი ვერ ვიპოვე"; row.hidden = false; const b0 = document.getElementById("btn-preview-charger"); if (b0) b0.hidden = true; return; }
+    const list = allCh.filter((c) => !CL || !CL.plugOk || CL.plugOk(c.type, plug));
+    const per = per100 * ((route.batteryImpact && route.batteryImpact.factor) || 1);
+    const txt = document.getElementById("preview-charger-text"), b = document.getElementById("btn-preview-charger"), mb = document.getElementById("btn-preview-plan-mode");
+    // v3.10.157 (77): a plan to arrive with the chosen %: "fewer stops" or "faster" (the most powerful chargers)
+    if (NE && NE.planCharges) {
+      let mode = "few"; try { mode = localStorage.getItem("tesla_nav_plan_mode") === "fast" ? "fast" : "few"; } catch (_) {}
+      const peak = carPeakKw(cfg);
+      const paint = () => {
+        const plan = NE.planCharges(route.coordinates, list, { socNow: be.currentSoC, usable, per100: per, extra, target, mode,
+          chargeMin: (x, from, to) => { const e = chargeEstimate(from, to, usable, x.kw, peak, x.st.price); return e ? e.min : null; } });
+        if (!plan.stops.length) {
+          if (txt) txt.textContent = "⚠️ ~" + arrivalSoC + "% ჩასვლისას: გზაზე დამტენი ვერ ვიპოვე";
+          if (b) b.hidden = true; if (mb) mb.hidden = true;
+          return;
+        }
+        const mins = plan.stops.reduce((a, x) => a + (x.min || 0), 0);
+        if (txt) txt.textContent = "⚡ " + plan.stops.map((x) => String(x.st.name || "დამტენი").slice(0, 18) + " " + x.kw + "kW →" + x.to + "%").join(" · ") +
+          " (~" + mins + " წთ" + (plan.ok ? ", ჩასვლისას ~" + target + "%+" : ", არ ჰყოფნის") + ")";
+        if (mb) { mb.hidden = false; mb.textContent = mode === "fast" ? "⚡ სწრაფი" : "🔢 ნაკლები"; }
+        if (b) {
+          b.hidden = false;
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const stops = plan.stops.map((x) => ({ lat: x.st.lat, lng: x.st.lon, name: x.st.name || "დამტენი" }));
+            if (typeof window.addStopToPreview === "function") window.addStopToPreview(stops);
+          };
+        }
+      };
+      if (mb) mb.onclick = (e) => { e.stopPropagation(); mode = mode === "fast" ? "few" : "fast"; try { localStorage.setItem("tesla_nav_plan_mode", mode); } catch (_) {} paint(); };
+      paint();
+      row.hidden = false;
+      return;
+    }
+    const s = suggestCharger(route.coordinates, list, be.currentSoC, usable, per, extra);
+    if (!s) { if (txt) txt.textContent = "⚠️ ~" + arrivalSoC + "% ჩასვლისას: გზაზე დამტენი ვერ ვიპოვე"; row.hidden = false; if (b) b.hidden = true; return; }
     if (txt) txt.textContent = "⚡ " + String(s.st.name || "დამტენი").slice(0, 28) + (s.kw ? " " + s.kw + " kW" : "") + ", " + s.alongKm + " კმ-ში (~" + s.socThere + "%)";
-    const b = document.getElementById("btn-preview-charger");
     if (b) {
       b.hidden = false;
       // v3.10.156 (55): the charger becomes a stop on the way; the destination stays

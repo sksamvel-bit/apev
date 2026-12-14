@@ -86,7 +86,7 @@ class TrafficSignalsEngine {
   requestTile(i, j) {
     const key = this.tileKey(i, j);
     const hit = this.tiles.get(key);
-    if (hit && Date.now() - hit.t < this.ttlMs && hit.haz) return Promise.resolve(hit);   // v3.10.119: a tile without hazards is fetched again (its lights stay meanwhile)
+    if (hit && Date.now() - hit.t < this.ttlMs && hit.haz && hit.xw) return Promise.resolve(hit);   // v3.10.157: a tile from before the crossings is fetched again   // v3.10.119: a tile without hazards is fetched again (its lights stay meanwhile)
     if (this.pending.has(key)) return this.pending.get(key);
     if (Date.now() < this.failUntil) return Promise.resolve(null); // back-off after failures
     if (this.pending.size >= 2) return Promise.resolve(null);      // polite to the public API
@@ -117,7 +117,9 @@ class TrafficSignalsEngine {
   static tileQuery(b) {
     const bb = "(" + b.s.toFixed(5) + "," + b.w.toFixed(5) + "," + b.n.toFixed(5) + "," + b.e.toFixed(5) + ")";
     return "[out:json][timeout:20];(node[highway=traffic_signals]" + bb + ";node[traffic_calming~\"^(bump|hump|table|cushion)$\"]" + bb +
-      ";node[railway=level_crossing]" + bb + ";nwr[amenity=school]" + bb + ";);out center 600;";
+      ";node[railway=level_crossing]" + bb + ";nwr[amenity=school]" + bb + ";);out center 600;" +
+      // v3.10.157 (72): pedestrian crossings without a light, a separate output with its own cap (they must not push lights out)
+      "node[highway=crossing][crossing!~\"^(traffic_signals|no)$\"]" + bb + ";out 300;";
   }
 
   async fetchTile(i, j) {
@@ -151,14 +153,14 @@ class TrafficSignalsEngine {
       if (typeof lat !== "number" || typeof lon !== "number") continue;
       const tg = el.tags || {};
       // v3.10.118: road hazards from the same answer (old answers have only traffic lights: everything is a signal there)
-      const kind = tg.traffic_calming ? "bump" : tg.railway === "level_crossing" ? "rail" : tg.amenity === "school" ? "school" : "signal";
+      const kind = tg.traffic_calming ? "bump" : tg.railway === "level_crossing" ? "rail" : tg.amenity === "school" ? "school" : tg.highway === "crossing" ? "xwalk" : "signal";
       const key = kind + lat.toFixed(5) + "," + lon.toFixed(5);
       if (seen.has(key)) continue;
       seen.add(key);
       if (kind === "signal") sigs.push({ lat, lon, name: tg.name || "შუქნიშანი" });
       else haz.push({ lat, lon, kind });
     }
-    return { t: Date.now(), sigs, haz };
+    return { t: Date.now(), sigs, haz, xw: 1 };
   }
 
   /** v3.10.118: all known hazards, de-duplicated like the signals. */
@@ -231,7 +233,8 @@ class TrafficSignalsEngine {
         // fetched again in the background (requestTile), so a slow Overpass never leaves the car without the lights it had
         if (now - v[0] < this.ttlMs) {
           this.tiles.set(k, { t: v[0], sigs: v[1].map(a => ({ lat: a[0], lon: a[1], name: a[2] || "შუქნიშანი" })),
-            haz: Array.isArray(v[2]) ? v[2].map(a => ({ lat: a[0], lon: a[1], kind: a[2] === "b" ? "bump" : a[2] === "r" ? "rail" : "school" })) : null });
+            haz: Array.isArray(v[2]) ? v[2].map(a => ({ lat: a[0], lon: a[1], kind: a[2] === "b" ? "bump" : a[2] === "r" ? "rail" : a[2] === "x" ? "xwalk" : "school" })) : null,
+            xw: v[3] ? 1 : 0 });   // v3.10.157: saved before the pedestrian crossings: fetched again in the background
         }
       }
     } catch (e) { /* ignore corrupt storage */ }
@@ -247,7 +250,10 @@ class TrafficSignalsEngine {
     try {
       if (typeof localStorage === "undefined") return;
       const o = {};
-      for (const [k, v] of this.tiles) o[k] = v.haz ? [v.t, v.sigs.map(s => [s.lat, s.lon, s.name === "შუქნიშანი" ? 0 : s.name]), v.haz.map(h => [h.lat, h.lon, h.kind[0]])]
+      // v3.10.157: pedestrian crossings are kept only for the 30 newest tiles (storage size); older tiles are saved without
+      // them (xw 0) and fetched again when the car comes back there
+      const keepXw = new Set([...this.tiles.keys()].slice(-30));
+      for (const [k, v] of this.tiles) o[k] = v.haz ? (() => { const xw = v.xw && keepXw.has(k); return [v.t, v.sigs.map(s => [s.lat, s.lon, s.name === "შუქნიშანი" ? 0 : s.name]), v.haz.filter(h => xw || h.kind !== "xwalk").map(h => [+h.lat.toFixed(5), +h.lon.toFixed(5), h.kind[0]]), xw ? 1 : 0]; })()
         : [v.t, v.sigs.map(s => [s.lat, s.lon, s.name === "შუქნიშანი" ? 0 : s.name])];
       localStorage.setItem(SIGNALS_STORAGE_KEY, JSON.stringify(o));
     } catch (e) { /* storage full / disabled: ignore */ }
@@ -489,7 +495,7 @@ class TrafficSignalsEngine {
    */
   findUpcomingHazards(currentPos, headingDeg, routeCoordinates) {
     if (!currentPos) return [];
-    const RULES = { bump: { max: 200, corridor: 20, cone: 40 }, rail: { max: 400, corridor: 25, cone: 45 }, school: { max: 350, corridor: 120, cone: 60 } };
+    const RULES = { bump: { max: 200, corridor: 20, cone: 40 }, rail: { max: 400, corridor: 25, cone: 45 }, school: { max: 350, corridor: 120, cone: 60 }, xwalk: { max: 150, corridor: 15, cone: 35 } };
     const [ci, cj] = this.tileIndex(currentPos.lat, currentPos.lng);
     const cand = [];
     for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {
@@ -533,7 +539,7 @@ class TrafficSignalsEngine {
       }
       if (!best[h.kind] || dist < best[h.kind].distanceMeters) best[h.kind] = { ...h, distanceMeters: Math.round(dist) };
     }
-    return ["rail", "school", "bump"].map((k) => best[k]).filter(Boolean);
+    return ["rail", "school", "bump", "xwalk"].map((k) => best[k]).filter(Boolean);
   }
 
   haversineMeters(lat1, lon1, lat2, lon2) {

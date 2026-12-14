@@ -144,6 +144,7 @@ class ChargersEngine {
         ${safePrice ? `<div><strong>ტარიფი:</strong> <span style="color:#fbbf24; font-weight:700;">${safePrice}</span></div>` : ''}
         ${safeHours ? `<div><strong>სამუშაო საათები:</strong> ${safeHours}</div>` : ''}
         <div class="popup-charge-est" style="color:#a7f3d0;"></div>
+        <div class="popup-notes" style="color:#fde68a; white-space:pre-line;"></div>
         <div class="popup-reports" style="color:#cbd5e1;"></div>
         <div style="display:flex; gap:6px;"><button type="button" class="popup-rep" data-ok="1" style="flex:1; min-height:40px; border-radius:8px; border:1px solid #10b981; background:transparent; color:#34d399; font-weight:700;">✅ იმუშავა</button><button type="button" class="popup-rep" data-ok="0" style="flex:1; min-height:40px; border-radius:8px; border:1px solid #ef4444; background:transparent; color:#fca5a5; font-weight:700;">❌ არ იმუშავა</button></div>
       </div>
@@ -157,6 +158,9 @@ class ChargersEngine {
     popup.on("open", () => {
       const el = popupEl.querySelector(".popup-charge-est"); if (el && window.RouteExtras) el.textContent = window.RouteExtras.chargeLine(st);
       ChargersEngine.paintReports(popupEl.querySelector(".popup-reports"), st.key);
+      // v3.10.157 (79, 80, 83): hotel charger, US car adapter, ☕ WC 🛒 within 200 m (nav-extras.js)
+      const ne = window.NavExtras, nEl = popupEl.querySelector(".popup-notes");
+      if (ne && typeof ne.chargerNotesFor === "function" && nEl) ne.chargerNotesFor(st).then((l) => { nEl.textContent = (l || []).join("\n"); }).catch(() => {});
     });
     // v3.10.156 (42): "worked / did not" with today's date (a dated note, not live status)
     popupEl.querySelectorAll(".popup-rep").forEach((b) => b.addEventListener("click", async (e) => {

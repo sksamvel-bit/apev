@@ -374,6 +374,7 @@
 
     function checkHazards() {
       const badge = document.getElementById("hazard-badge");
+      window.__hazardsList = hazards;   // v3.10.157 (74): the route briefing counts the live ones on the route
       if (!badge) return;
       const p = carPos(), f = lastFix();
       const spd = f ? f.spd * 3.6 : 0;
@@ -384,22 +385,33 @@
       badge.classList.toggle("show", !!hit);
       if (hit && !announced.has(hit.h.id)) {
         announced.set(hit.h.id, Date.now());
+        // v3.10.157 (71): police reported within 150 m of a fixed camera: the camera prompt already covers it (no second voice)
+        const cams = (window.camerasEngine && window.camerasEngine.cameras) || [];
+        if (hit.h.type === "police" && cams.some((c) => isFinite(c.lat) && distanceM({ lat: hit.h.lat, lng: hit.h.lon }, { lat: c.lat, lng: c.lon != null ? c.lon : c.lng }) < 150)) return;
         if (window.speechAssistant && window.speechAssistant.speak) window.speechAssistant.speak("ყურადღება, წინ " + HAZ[hit.h.type].name);
         else if (window.speechAssistant && window.speechAssistant.chime) window.speechAssistant.chime();
       }
     }
 
     // ---- favorites sync (home / work) ----
-    const snapshot = () => ({ home: placeOf("saved_home"), work: placeOf("saved_work") });
+    const stars = () => { try { const l = JSON.parse(ls("tesla_nav_stars") || "[]"); return Array.isArray(l) ? l.slice(0, 10) : []; } catch (_) { return []; } };
+    const snapshot = () => ({ home: placeOf("saved_home"), work: placeOf("saved_work"), stars: stars() });   // v3.10.157 (75): + stars
+    let favTimer = 0;
+    window.syncFavsSoon = () => { clearTimeout(favTimer); favTimer = setTimeout(syncFavs, 3000); };
     async function syncFavs() {
       let last = null; try { last = JSON.parse(ls("tesla_nav_favs_sync") || "null"); } catch (_) {}
       const cur = snapshot(), curS = JSON.stringify(cur);
       try {
         if (!last || JSON.stringify(last.data) !== curS) {
-          if (!cur.home && !cur.work && !last) { /* nothing local yet: just read */ }
+          if (!cur.home && !cur.work && !cur.stars.length && !last) { /* nothing local yet: just read */ }
           else {
-            const r = await fetch("/api/favorites", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ base: (last && last.t) || 0, code: window.__remoteCode || "" }, cur)) });
-            if (r.ok) { const j = await r.json(); if (j.accepted) { ls("tesla_nav_favs_sync", JSON.stringify({ t: j.t || 0, data: cur })); return; } apply(j); }
+            // v3.10.157: a device last synced before stars existed sends no stars (the server keeps what another device saved)
+            // and takes the server's list back
+            const noStars = !!(last && last.data && !("stars" in last.data));
+            const body = Object.assign({ base: (last && last.t) || 0, code: window.__remoteCode || "" }, cur);
+            if (noStars) delete body.stars;
+            const r = await fetch("/api/favorites", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+            if (r.ok) { const j = await r.json(); if (j.accepted && !noStars) { ls("tesla_nav_favs_sync", JSON.stringify({ t: j.t || 0, data: cur })); return; } apply(j); }
             return;
           }
         }
@@ -416,6 +428,7 @@
         if (isFinite(f.lat)) fc[f.text] = { lat: f.lat, lng: f.lng, name: f.name || f.text };
       }
       ls("tesla_nav_fav_coords", JSON.stringify(fc));
+      if (Array.isArray(j.stars)) ls("tesla_nav_stars", JSON.stringify(j.stars.slice(0, 10)));
       ls("tesla_nav_favs_sync", JSON.stringify({ t: j.t, data: snapshot() }));
       const h = document.getElementById("input-home-addr"), w = document.getElementById("input-work-addr");
       if (h) h.value = ls("saved_home") || "";
@@ -562,7 +575,24 @@
       const p = carPos();
       if (!p || !gpsFresh() || window.__gmapNavigating || (window.routingEngine && window.routingEngine.isNavigating)) return;
       const home = placeOf("saved_home"), work = placeOf("saved_work");
-      let target = home && isFinite(home.lat) && distanceM(p, home) > 800 ? { ...home, icon: "🏠", label: "სახლამდე", key: "saved_home", title: "🏠 სახლი" } : null;
+      let target = null;
+      // v3.10.157 (73): where this car usually goes now (weekday + hour, from the local trip log; 3 trips or more)
+      const NE = window.NavExtras;
+      if (NE && NE.predictDest && !/[?&]predict=0(&|$)/.test(q)) {
+        let trips = []; try { trips = JSON.parse(ls("tesla_nav_trips") || "[]"); } catch (_) {}
+        let stars = []; try { stars = JSON.parse(ls("tesla_nav_stars") || "[]"); } catch (_) {}
+        let recents = []; try { recents = JSON.parse(ls("tesla_nav_recents") || "[]"); } catch (_) {}
+        const places = [];
+        if (home && isFinite(home.lat)) places.push({ lat: home.lat, lng: home.lng, label: "🏠 სახლამდე", fav: { ...home, key: "saved_home", title: "🏠 სახლი" } });
+        if (work && isFinite(work.lat)) places.push({ lat: work.lat, lng: work.lng, label: "🏢 სამსახურამდე", fav: { ...work, key: "saved_work", title: "🏢 სამსახური" } });
+        for (const x of (Array.isArray(stars) ? stars : []).concat(Array.isArray(recents) ? recents.slice(0, 10) : [])) {
+          const lng = x.lng != null ? x.lng : x.lon;
+          if (x && isFinite(x.lat) && isFinite(lng)) places.push({ lat: x.lat, lng, label: "📍 " + String(x.title || x.name || "").slice(0, 22), dest: { lat: x.lat, lng, title: x.title || x.name || "" } });
+        }
+        const pr = NE.predictDest(Array.isArray(trips) ? trips : [], Date.now(), p, places);
+        if (pr) target = pr.place.fav ? Object.assign({}, pr.place.fav, { icon: "🔮", label: pr.place.label.replace(/^\S+\s/, "") }) : { lat: pr.place.lat, lng: pr.place.lng, icon: "🔮", label: pr.place.label.replace(/^📍\s/, "") + "-მდე", dest: pr.place.dest };
+      }
+      if (!target) target = home && isFinite(home.lat) && distanceM(p, home) > 800 ? { ...home, icon: "🏠", label: "სახლამდე", key: "saved_home", title: "🏠 სახლი" } : null;
       if (!target && work && isFinite(work.lat) && distanceM(p, work) > 800) target = { ...work, icon: "🏢", label: "სამსახურამდე", key: "saved_work", title: "🏢 სამსახური" };
       if (!target) return;
       let min = null;
@@ -579,7 +609,8 @@
       chip.textContent = target.icon + " " + target.label + " ~" + min + " წთ ▶";
       chip.addEventListener("click", (e) => {
         e.stopPropagation(); chip.remove();
-        if (typeof window.handleAddressSearchAndNavigate === "function") window.handleAddressSearchAndNavigate(target.text, target.title);
+        if (target.dest && typeof window.prepareRoutePreview === "function") window.prepareRoutePreview({ lat: target.dest.lat, lng: target.dest.lng }, target.dest.title, target.dest.title);
+        else if (typeof window.handleAddressSearchAndNavigate === "function") window.handleAddressSearchAndNavigate(target.text, target.title);
       });
       document.body.appendChild(chip);
       const end = Date.now() + 25000;

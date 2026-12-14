@@ -22,7 +22,7 @@ const STATIC_WHITELIST = new Set([
   'maplibre-gl.js','maplibre-gl.css','map-gl.js',
   'app.js','routing.js','traffic.js','traffic-signals.js','chargers.js','charger-list.js','search.js','tesla-style.js',
   'battery.js','weather.js','devices-panel.js','speech.js','turn-audio.js','speed-limit.js','speed-cameras.js',
-  'sim-drive.js','gmap.js','accel-timer.js','lite.html','trip-log.js','eta.html','drive-extras.js','route-extras.js',
+  'sim-drive.js','gmap.js','accel-timer.js','lite.html','trip-log.js','eta.html','drive-extras.js','route-extras.js','nav-extras.js',
   'manifest.json','icon.svg','icon-192.png','icon-512.png','sw.js'
 ]);
 
@@ -881,6 +881,71 @@ function refreshCameras() {
   return camerasPending;
 }
 
+// ---- v3.10.157 (83): cafe / toilets / shop near the DC chargers, once a day (file cache only: no Upstash write) ----
+const AMEN_FILE = path.join(process.env.DATA_DIR || PUBLIC_DIR, 'charger-amenities.json');
+const AMEN_TTL_MS = 24 * 3600 * 1000;
+let amenCache = { t: 0, map: {} }, amenPending = null, amenNextTry = 0;
+try { if (fs.existsSync(AMEN_FILE)) { const v = JSON.parse(fs.readFileSync(AMEN_FILE, 'utf8')); if (v && v.map) amenCache = { t: Number(v.t) || 0, map: v.map }; } } catch (_) {}
+/** DC chargers (> 22 kW) as unique [lat, lng] points, keyed like the browser (4 decimals). */
+function amenityPoints(stations) {
+  const seen = new Map();
+  for (const st of stations || []) {
+    const kw = parseFloat(String(st.power || '').replace(',', '.')) || 0;
+    const lat = Number(st.lat), lng = Number(st.lng != null ? st.lng : st.lon);
+    if (kw <= 22 || !isFinite(lat) || !isFinite(lng)) continue;
+    const key = lat.toFixed(4) + ',' + lng.toFixed(4);
+    if (!seen.has(key)) seen.set(key, [lat, lng]);
+  }
+  return seen;
+}
+function amenityQuery(points) {
+  const parts = [];
+  for (const [lat, lng] of points.values()) parts.push('nwr(around:200,' + lat.toFixed(5) + ',' + lng.toFixed(5) + ')[~"^(amenity|shop)$"~"^(cafe|restaurant|fast_food|toilets|supermarket|convenience)$"];');
+  return '[out:json][timeout:90];(' + parts.join('') + ');out tags center;';
+}
+/** { key: "cws" subset } for every charger with something within 210 m. */
+function amenityMap(points, elements) {
+  const pois = [];
+  for (const el of elements || []) {
+    const lat = typeof el.lat === 'number' ? el.lat : el.center && el.center.lat, lon = typeof el.lon === 'number' ? el.lon : el.center && el.center.lon;
+    const t = el.tags || {};
+    if (typeof lat !== 'number' || typeof lon !== 'number') continue;
+    const k = /^(cafe|restaurant|fast_food)$/.test(t.amenity || '') ? 'c' : t.amenity === 'toilets' ? 'w' : /^(supermarket|convenience)$/.test(t.shop || '') ? 's' : '';
+    if (k) pois.push([lat, lon, k]);
+  }
+  const out = {};
+  for (const [key, [lat, lng]] of points) {
+    const kx = 111320 * Math.cos(lat * Math.PI / 180);
+    let f = '';
+    for (const [a, b, k] of pois) {
+      if (f.includes(k) || Math.abs(a - lat) > 0.003) continue;
+      if (Math.hypot((a - lat) * 110540, (b - lng) * kx) <= 210) f += k;
+    }
+    if (f) out[key] = ['c', 'w', 's'].filter((x) => f.includes(x)).join('');
+  }
+  return out;
+}
+function refreshAmenities() {
+  if (amenPending) return amenPending;
+  amenPending = (async () => {
+    const points = amenityPoints(await getLiveGeorgiaChargers().catch(() => []));
+    if (!points.size) { amenNextTry = Date.now() + 6 * 3600 * 1000; return amenCache; }
+    const q = amenityQuery(points);
+    for (const ep of CAMERAS_ENDPOINTS) {
+      try {
+        const j = await overpassPost(ep, q);
+        amenCache = { t: Date.now(), map: amenityMap(points, j && j.elements) };
+        try { fs.writeFileSync(AMEN_FILE, JSON.stringify(amenCache)); } catch (_) {}
+        console.log('[amenities] ' + Object.keys(amenCache.map).length + ' of ' + points.size + ' DC chargers have something near');
+        return amenCache;
+      } catch (_) {}
+    }
+    amenNextTry = Date.now() + 6 * 3600 * 1000;   // Overpass busy: try again in 6 h, keep the old list meanwhile
+    return amenCache;
+  })().finally(() => { amenPending = null; });
+  return amenPending;
+}
+
 // ---- Overpass tile cache for the speed limit and traffic light tiles (v3.10.69, audit H2) ----
 // The car used to ask the public Overpass servers itself and gave up after 12-20 s; Overpass often needs longer or answers
 // 429 when busy. Now the car asks /api/overpass?data=<the same query> first: the server waits up to 100 s, keeps every
@@ -891,7 +956,7 @@ const OVERPASS_FRESH_MS = 7 * 24 * 3600 * 1000, OVERPASS_STALE_MS = 30 * 24 * 36
 
 // v3.10.118: the traffic light tile also asks for speed bumps, railway level crossings and schools (TrafficSignalsEngine.tileQuery);
 // the same box four times, nothing else
-const OVERPASS_HAZ_RE = /^\[out:json\]\[timeout:\d{1,3}\];\(node\[highway=traffic_signals\](\((-?\d{1,3}\.\d{1,7}),(-?\d{1,3}\.\d{1,7}),(-?\d{1,3}\.\d{1,7}),(-?\d{1,3}\.\d{1,7})\));node\[traffic_calming~"\^\(bump\|hump\|table\|cushion\)\$"\]\1;node\[railway=level_crossing\]\1;nwr\[amenity=school\]\1;\);out center 600;$/;
+const OVERPASS_HAZ_RE = /^\[out:json\]\[timeout:\d{1,3}\];\(node\[highway=traffic_signals\](\((-?\d{1,3}\.\d{1,7}),(-?\d{1,3}\.\d{1,7}),(-?\d{1,3}\.\d{1,7}),(-?\d{1,3}\.\d{1,7})\));node\[traffic_calming~"\^\(bump\|hump\|table\|cushion\)\$"\]\1;node\[railway=level_crossing\]\1;nwr\[amenity=school\]\1;\);out center 600;(?:node\[highway=crossing\]\[crossing!~"\^\(traffic_signals\|no\)\$"\]\1;out 300;)?$/;   // v3.10.157 (72): + pedestrian crossings, own cap
 
 /** The cache key of an allowed tile query (the [timeout:N] part removed), or null for anything else. */
 function overpassTileKey(q) {
@@ -1430,6 +1495,16 @@ function saveFavs() {
   return Promise.resolve(true);
 }
 /** One place: { text, lat, lng, name } (coordinates optional: a typed address the car has not looked up yet). */
+function cleanStars(list) {
+  const out = [];
+  for (const x of list.slice(0, 10)) {
+    if (!x || typeof x !== 'object') continue;
+    const lat = Number(x.lat), lng = Number(x.lng);
+    if (!(Math.abs(lat) <= 90 && Math.abs(lng) <= 180) || x.lat == null || x.lng == null) continue;
+    out.push({ title: String(x.title || '').slice(0, 80), subtitle: String(x.subtitle || '').slice(0, 120), lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6 });
+  }
+  return out;
+}
 function cleanFav(f) {
   if (!f || typeof f !== 'object') return null;
   const text = String(f.text || '').trim().slice(0, 160);
@@ -2221,6 +2296,14 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // v3.10.157 (83): GET /api/charger-amenities -> { t, map: { "lat4,lng4": "cws" } } (☕ cafe/restaurant, WC, 🛒 shop within 200 m
+  // of each DC charger). One Overpass query a day for all of them, made by the server; the car never asks Overpass for this.
+  if (pathname === '/api/charger-amenities') {
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, max-age=3600' }); res.end(JSON.stringify(obj)); };
+    if (Date.now() - amenCache.t > AMEN_TTL_MS && Date.now() > amenNextTry) refreshAmenities().catch(() => {});
+    return send(200, amenCache);
+  }
+
   // v3.10.156 (42): GET /api/charger-reports -> { key: [{ t, ok, guest? }] }; POST /api/charger-report { key, ok }
   if (pathname === '/api/charger-reports' || pathname === '/api/charger-report') {
     const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
@@ -2261,7 +2344,7 @@ const server = http.createServer((req, res) => {
     try { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return send(403, { error: 'origin' }); } catch (_) { return send(403, { error: 'origin' }); }
     let body = '';
     req.setEncoding('utf8');
-    req.on('data', (c) => { body += c; if (body.length > 2048) req.destroy(); });
+    req.on('data', (c) => { body += c; if (body.length > 6144) req.destroy(); });   // v3.10.157: room for 10 stars
     req.on('end', () => {
       let p = null;
       try { p = JSON.parse(body || '{}'); } catch (_) {}
@@ -2277,8 +2360,9 @@ const server = http.createServer((req, res) => {
         // a device that never synced does not overwrite what another device saved; a local edit after a sync does.
         const base = Number(p.base) || 0;
         if (!base && cur.t) return send(200, Object.assign({ accepted: false }, cur));
-        const rec = { home: cleanFav(p.home), work: cleanFav(p.work), t: Math.max(Date.now(), (cur.t || 0) + 1) };
-        if (JSON.stringify([rec.home, rec.work]) === JSON.stringify([cur.home || null, cur.work || null])) return send(200, Object.assign({ accepted: true }, cur));
+        // v3.10.157 (75): + up to 10 starred places; a device without stars in its request (an old page) keeps the saved ones
+        const rec = { home: cleanFav(p.home), work: cleanFav(p.work), stars: Array.isArray(p.stars) ? cleanStars(p.stars) : (cur.stars || []), t: Math.max(Date.now(), (cur.t || 0) + 1) };
+        if (JSON.stringify([rec.home, rec.work, rec.stars]) === JSON.stringify([cur.home || null, cur.work || null, cur.stars || []])) return send(200, Object.assign({ accepted: true }, cur));
         if (!extraWriteAllowed()) return send(429, { error: 'daily-cap' });
         favs[key] = rec;
         return saveFavs().then((ok) => ok === false ? send(503, { error: 'store-unavailable' }) : send(200, Object.assign({ accepted: true }, rec)));
@@ -2594,6 +2678,9 @@ if (typeof module !== 'undefined' && module.exports) {
     GEOCHARGE_TARIFF_MEDIANS,
     applyTariffs,
     overpassTileKey,
+    amenityPoints,
+    amenityQuery,
+    amenityMap,
     haversineMeters,
     deduplicateStations,
     isDuplicateStation,

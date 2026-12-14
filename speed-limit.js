@@ -322,6 +322,12 @@ class SpeedLimitEngine {
       currentSpeedKmh > (this.currentLimit + 5);
 
     this.badgeEl.classList.toggle("speeding", isOverspeeding);
+    if (this._speedingShown !== isOverspeeding) {
+      this._speedingShown = isOverspeeding;
+      // v3.10.157 (56): the speed number turns red too (Lite has no animation, so the static colour must carry the warning)
+      const hud = this.badgeEl.closest ? this.badgeEl.closest(".car-hud-stats") : null;
+      if (hud) hud.classList.toggle("overspeed", isOverspeeding);
+    }
     this.overspeedChime(isOverspeeding, Date.now(), currentSpeedKmh, this.currentLimit);
   }
 
@@ -497,6 +503,7 @@ class SpeedLimitEngine {
         bus: SpeedLimitEngine.hasBusLane(t) || undefined,                                      // v3.10.156 (45)
         haz: SpeedLimitEngine.roadHazard(t.hazard) || undefined,                               // v3.10.156 (46)
         cond: t["maxspeed:conditional"] ? String(t["maxspeed:conditional"]).slice(0, 60) : undefined,
+        ow: SpeedLimitEngine.oneway(t) || undefined,                                             // v3.10.157 (69)
         pts: el.geometry.map(g => [g.lat, g.lon])
       });
     }
@@ -539,7 +546,7 @@ class SpeedLimitEngine {
           if (diff > 90) diff = 180 - diff;
           score += diff > 45 ? 30 : diff * 0.25;
         }
-        if (!best || score < best.score) best = { score, w };
+        if (!best || score < best.score) best = { score, w, segBrg: l2 > 0 ? (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360 : null };
       }
     }
     if (!best) return null;
@@ -556,6 +563,8 @@ class SpeedLimitEngine {
       bus: !!w.bus,
       haz: w.haz || null,
       cond: w.cond || null,
+      ow: w.ow || 0,
+      segBrg: best.segBrg,
       id: w.id
     };
   }
@@ -604,6 +613,41 @@ class SpeedLimitEngine {
       }
     }
     return found;
+  }
+
+  /** v3.10.157 (69): is there a way within maxM that may be driven in direction hdg (a two-way road along it, or a one-way
+   *  one pointing this way)? Used before a wrong-way warning: on a divided road the GPS may sit on the opposite carriageway. */
+  legalWayNear(lat, lng, hdg, maxM = 35) {
+    const [i, j] = this.tileIndex(lat, lng);
+    const tile = this.osmTiles && this.osmTiles.get(this.tileKey(i, j));
+    if (!tile) return false;
+    const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 110540;
+    const diff = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180);
+    for (const w of tile.ways) {
+      const pts = w.pts;
+      for (let k = 0; k < pts.length - 1; k++) {
+        const ax = (pts[k][1] - lng) * kx, ay = (pts[k][0] - lat) * ky, bx = (pts[k + 1][1] - lng) * kx, by = (pts[k + 1][0] - lat) * ky;
+        const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+        if (!(l2 > 0)) continue;
+        const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / l2));
+        if (Math.hypot(ax + t * dx, ay + t * dy) > maxM) continue;
+        const brg = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+        const ow = w.ow || 0;
+        if (ow === 0 ? Math.min(diff(brg, hdg), diff(brg + 180, hdg)) <= 40 : diff(ow === -1 ? brg + 180 : brg, hdg) <= 40) return true;
+      }
+    }
+    return false;
+  }
+
+  /** v3.10.157 (69): OSM one-way direction: 1 = along the way's drawing, -1 = against it, 0 = both ways. Roundabouts and
+   *  motorways are one-way by definition; "reversible" / alternating roads and bicycle-only exceptions count as two-way. */
+  static oneway(t) {
+    const v = String((t && t.oneway) || "").toLowerCase();
+    if (v === "yes" || v === "true" || v === "1") return 1;
+    if (v === "-1" || v === "reverse") return -1;
+    if (v === "no" || v === "reversible" || v === "alternating") return 0;
+    if (t && (t.junction === "roundabout" || t.junction === "circular" || /^motorway$/.test(t.highway || ""))) return 1;
+    return 0;
   }
 
   /** v3.10.156 (45): a bus (or PSV) lane on this road: busway=*, lanes:bus / lanes:psv > 0, bus:lanes / psv:lanes with "designated". */

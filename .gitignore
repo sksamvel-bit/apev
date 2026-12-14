@@ -10,3 +10,4 @@ tariffs-cache.json
 .claude/settings.local.json
 chargers-live.json
 trip-plans.json
+charger-amenities.json

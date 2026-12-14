@@ -160,7 +160,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.156";
+const APP_VERSION = "3.10.157";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -1007,6 +1007,25 @@ function initSubsystems() {
       lastManeuverState.icon = data.icon;
     }
 
+    // v3.10.157 (61): "turn now": under 150 m (300 m above 70 km/h) the card is brighter, the street line gives way to a bar that
+    // empties towards the turn (set once per GPS fix, no animation)
+    if (navHudEl) {
+      const NE = window.NavExtras, lim = NE && NE.turnNowM ? NE.turnNowM(data.kmh || 0) : 150;
+      const now = isFinite(data.distM) && data.distM <= lim && !/straight/.test(data.icon || "");
+      if (navHudEl.classList.contains("turn-now") !== now) navHudEl.classList.toggle("turn-now", now);
+      if (now) {
+        let bar = document.getElementById("turn-now-bar");
+        if (!bar) { bar = document.createElement("div"); bar.id = "turn-now-bar"; bar.className = "turn-now-bar"; bar.innerHTML = "<i></i>"; const row = navHudEl.querySelector(".maneuver-text-box"); if (row) row.appendChild(bar); }
+        const f = Math.max(0, Math.min(1, data.distM / lim));
+        if (bar.firstChild) bar.firstChild.style.transform = "scaleX(" + f.toFixed(2) + ")";
+      }
+    }
+    // v3.10.157 (66): the next turn in the header of an open window (settings / phone), which covers the turn card
+    {
+      const chip = (data.distanceStr || "") + " " + (data.instruction || "");
+      document.querySelectorAll(".modal-nav-chip").forEach((el) => { if (el.textContent !== chip) el.textContent = chip; if (el.hidden) el.hidden = false; });
+    }
+
     // Render Lane Guidance with dirty check
     if (laneContainer) {
       const lanesKey = JSON.stringify(data.lanes || []);
@@ -1130,10 +1149,12 @@ function initGeolocation() {
   navigator.geolocation.watchPosition(
     (position) => {
       gpsBadge.classList.remove("simulated");
-      window.__lastGpsAt = Date.now();
       const coords = position.coords;
       const lat = coords.latitude;
       const lng = coords.longitude;
+      // v3.10.157 (68): a fix worse than 60 m or an impossible jump is dropped (10 s at most): no fake reroute, no wasted permit
+      if (gpsGuard && !gpsGuard.accept({ t: Date.now(), lat, lng, acc: coords.accuracy })) return;
+      window.__lastGpsAt = Date.now();
       const now = performance.now();
 
       let speed = (typeof coords.speed === "number" && !isNaN(coords.speed) && coords.speed !== null)
@@ -1166,6 +1187,7 @@ function initGeolocation() {
       checkSpeedCameras({ lat, lng }, speed);
       // v3.10.153 ?accel=1 only: the raw speed (not rounded) and the fix's own time stamp
       if (window.__accelHook) window.__accelHook({ t: position.timestamp || Date.now(), kmh: typeof coords.speed === "number" && isFinite(coords.speed) ? coords.speed * 3.6 : speed, lat, lng });
+      if (window.__navFixHook) { try { window.__navFixHook({ t: Date.now(), lat, lng, kmh: speed, acc: coords.accuracy, rawHdg: rawHeading }); } catch (e) { console.warn("nav extras:", e); } }   // v3.10.157 (69, 70)
       if (window.__tripHook) window.__tripHook({ t: position.timestamp || Date.now(), kmh: speed, lat, lng, acc: coords.accuracy });   // v3.10.154 trip log (local only)
       fetchWeatherForPos(lat, lng);
 
@@ -1458,9 +1480,13 @@ const GPS_LOST_MS = 15000;
 function gpsLost(lastFixAt, now, lastSpeedKmh, simulated) {
   return !!lastFixAt && !simulated && lastSpeedKmh > 5 && now - lastFixAt > GPS_LOST_MS;
 }
+const GPS_STALE_MS = 5000;   // v3.10.157 (62): the turn card's numbers fade with a "~" when the position is older than this
+const gpsGuard = window.NavExtras && window.NavExtras.createGpsGuard && !/[?&]gpsguard=0(&|$)/.test(location.search) ? window.NavExtras.createGpsGuard() : null;
 function watchSystemStatus(dot) {
-  let lostShown = false;
+  let lostShown = false, staleShown = false;
   setInterval(() => {
+    const stale = !!window.__lastGpsAt && !dot.classList.contains("simulated") && (window.currentSpeedKmhForLock || 0) > 5 && Date.now() - window.__lastGpsAt > GPS_STALE_MS;
+    if (stale !== staleShown) { staleShown = stale; document.documentElement.classList.toggle("gps-stale", stale); }
     const lost = gpsLost(window.__lastGpsAt, Date.now(), window.currentSpeedKmhForLock || 0, dot.classList.contains("simulated"));
     if (lost === lostShown) return;
     lostShown = lost;
@@ -1708,12 +1734,13 @@ async function prepareRoutePreview(destLatLng, destTitle = "დანიშნ�
 
 /** v3.10.156: the previewed destination stays; `stop` (a charger) is added on the way and the card is filled again. */
 async function addStopToPreview(stop) {
-  if (!pendingDestination || !stop || !isFinite(stop.lat)) return false;
+  const stops = (Array.isArray(stop) ? stop : [stop]).filter((x) => x && isFinite(x.lat) && isFinite(x.lng)).slice(0, 4);   // v3.10.157 (77): a whole charge plan
+  if (!pendingDestination || !stops.length) return false;
   try {
     showToast("⚡ გაჩერება ემატება... ⏳", "info", 1500);
-    const route = await routingEngine.calculateRoute(currentPos, pendingDestination.latlng, false, { via: [stop] });
+    const route = await routingEngine.calculateRoute(currentPos, pendingDestination.latlng, false, { via: stops });
     if (!route) return false;
-    pendingDestination.via = [stop];
+    pendingDestination.via = stops;
     fillPreviewCard(route, pendingDestination.title, pendingDestination.address);
     return true;
   } catch (err) {
@@ -1858,14 +1885,31 @@ function restoreActiveRouteState() {
   }
 }
 
+function showResumeButton(saved) {
+  let b = document.getElementById("btn-nav-resume");
+  if (!b) {
+    b = document.createElement("button");
+    b.id = "btn-nav-resume"; b.type = "button"; b.className = "nav-resume-btn";
+    ["touchstart", "mousedown", "pointerdown"].forEach((t) => b.addEventListener(t, (ev) => ev.stopPropagation()));
+    document.body.appendChild(b);
+  }
+  b.textContent = "↩ გაგრძელება: " + String(saved.destName || "").slice(0, 28);
+  b.hidden = false;
+  clearTimeout(b._t);
+  b.onclick = (ev) => { ev.stopPropagation(); b.hidden = true; clearTimeout(b._t); startNavigation(saved.dest, saved.destName, true, Array.isArray(saved.via) ? saved.via : []); };
+  b._t = setTimeout(() => { b.hidden = true; }, 6000);
+}
+
 // Cancel Navigation
 function cancelNavigation() {
   dismissRoutePreview();
   routingEngine.clearRoute();
   clearActiveRouteState();
   removeDestMarker();
-  document.getElementById("nav-hud").classList.remove("active");
+  document.getElementById("nav-hud").classList.remove("active", "turn-now");
   document.getElementById("traffic-signal-alert").classList.remove("active");
+  { const hz = document.getElementById("hazard-alert"); if (hz) hz.classList.remove("active"); }
+  document.querySelectorAll(".modal-nav-chip").forEach((el) => { el.hidden = true; });
   document.getElementById("hud-battery-row").style.display = "none";
   const laneEl = document.getElementById("hud-lane-guidance");
   if (laneEl) laneEl.style.display = "none";
@@ -1985,6 +2029,24 @@ function renderFavoritesDropdown() {
     }
   };
 
+  // v3.10.157 (75): starred places under home / work
+  const stars = loadStars();
+  if (stars.length) {
+    const box = container.querySelector(".search-favorites-box");
+    stars.forEach((x) => {
+      const it = { title: x.title, subtitle: x.subtitle, lat: x.lat, lon: x.lng };
+      const row = searchRow("⭐", x.title, x.subtitle, currentPos && isFinite(currentPos.lat) ? window.SearchUtil.distKm(currentPos.lat, currentPos.lng, x.lat, x.lng) : null, () => {
+        container.classList.remove("show");
+        prepareRoutePreview({ lat: x.lat, lng: x.lng }, x.title, x.subtitle || x.title);
+      });
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "search-item-tool"; b.textContent = "⭐"; b.title = "ვარსკვლავის მოხსნა";
+      ["touchstart", "mousedown", "pointerdown"].forEach((t) => b.addEventListener(t, (e) => e.stopPropagation()));
+      b.addEventListener("click", (e) => { e.stopPropagation(); toggleStar(it); renderFavoritesDropdown(); });
+      row.appendChild(b);
+      (box || container).appendChild(row);
+    });
+  }
   container.classList.add("show");
 }
 
@@ -2099,6 +2161,35 @@ async function runOnlineSearch(query) {
   }
 }
 
+// v3.10.157 (75): starred places (up to 10, synced like home / work) and deleting a recent one (only when parked)
+const STARS_KEY = "tesla_nav_stars";
+function loadStars() { try { const l = JSON.parse(localStorage.getItem(STARS_KEY) || "[]"); return Array.isArray(l) ? l : []; } catch (_) { return []; } }
+function isStarred(lat, lng) { return loadStars().some((x) => Math.abs(x.lat - lat) < 1e-4 && Math.abs(x.lng - lng) < 1e-4); }
+function toggleStar(it) {
+  let l = loadStars();
+  if (isStarred(it.lat, it.lon)) l = l.filter((x) => !(Math.abs(x.lat - it.lat) < 1e-4 && Math.abs(x.lng - it.lon) < 1e-4));
+  else { if (l.length >= 10) { showToast("⭐ მაქსიმუმ 10 ვარსკვლავი", "info", 2500); return false; } l.push({ title: String(it.title || "").slice(0, 80), subtitle: String(it.subtitle || "").slice(0, 120), lat: it.lat, lng: it.lon }); }
+  try { localStorage.setItem(STARS_KEY, JSON.stringify(l)); } catch (_) {}
+  if (typeof window.syncFavsSoon === "function") window.syncFavsSoon();
+  return true;
+}
+function addRecentTools(row, it, repaint) {
+  const mk = (txt, title, fn) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "search-item-tool"; b.textContent = txt; b.title = title;
+    ["touchstart", "mousedown", "pointerdown"].forEach((t) => b.addEventListener(t, (e) => e.stopPropagation()));
+    b.addEventListener("click", (e) => { e.stopPropagation(); fn(); });
+    row.appendChild(b);
+  };
+  mk(isStarred(it.lat, it.lon) ? "⭐" : "☆", "ვარსკვლავი", () => { if (toggleStar(it)) repaint(); });
+  mk("✕", "წაშლა ბოლოდან", () => {
+    if ((window.currentSpeedKmhForLock || 0) > 5) { showToast("წაშლა მხოლოდ გაჩერებისას", "info", 2500); return; }
+    try { localStorage.setItem(RECENTS_KEY, JSON.stringify(loadRecents().filter((r) => !(r.title === it.title && Math.abs(r.lat - it.lat) < 1e-5)))); } catch (_) {}
+    repaint();
+  });
+}
+window.loadStars = loadStars;
+
 function searchRow(icon, title, subtitle, km, onPick) {
   const div = document.createElement("div");
   div.className = "search-item";
@@ -2142,7 +2233,10 @@ function renderSuggestions(query, online) {
   };
 
   const local = window.SearchUtil.rankLocal(query, localSearchItems(), currentPos, 8);
-  const addLocal = (it) => container.appendChild(searchRow(it.kind === "recent" ? "🕘" : "⚡", it.title, it.subtitle, it.km, () => pick(it.title, it.subtitle, it.lat, it.lon)));
+  const addLocal = (it) => {
+    const row = container.appendChild(searchRow(it.kind === "recent" ? "🕘" : "⚡", it.title, it.subtitle, it.km, () => pick(it.title, it.subtitle, it.lat, it.lon)));
+    if (it.kind === "recent") addRecentTools(row, it, () => renderSuggestions(query, online));   // v3.10.157 (75)
+  };
   local.filter((it) => it.kind === "recent").slice(0, 3).forEach(addLocal);
 
   if (online && online.results) {
@@ -2186,7 +2280,25 @@ function escapeHtml(v) {
 window.escapeHtml = escapeHtml;
 
 // Toast Notification System (Non-blocking Tesla notifications)
+// v3.10.157 (59): a queue. While navigating at most one toast shows (below the turn card, not on it); the same text within 10 s
+// is not shown again; longer texts stay longer; an error / warning replaces a plain one, a plain one waits its turn.
+const TOAST_RANK = { error: 3, warning: 2, success: 1, info: 1 };
+let toastShown = null, toastQueue = [];
+const toastSeen = new Map();
+function toastNavigating() {
+  const hud = document.getElementById("nav-hud");
+  return !!((hud && hud.classList.contains("active")) || document.body.classList.contains("gmap-navigating"));
+}
+function toastDuration(message, duration) {
+  return Math.max(duration || 0, Math.min(9000, 2500 + String(message || "").length * 45));
+}
 function showToast(message, type = "info", duration = 3500) {
+  const now = Date.now(), key = type + "|" + message;
+  const nav0 = toastNavigating();
+  const seen = toastSeen.get(key);
+  if (nav0 && seen && now - seen < 10000) return;   // while driving the same text again within 10 s is noise; parked, a tap's answer always shows
+  toastSeen.set(key, now);
+  if (toastSeen.size > 60) { for (const [k, t] of toastSeen) if (now - t > 10000) toastSeen.delete(k); }
   let container = document.getElementById("tesla-toast-container");
   if (!container) {
     container = document.createElement("div");
@@ -2194,22 +2306,40 @@ function showToast(message, type = "info", duration = 3500) {
     container.className = "tesla-toast-container";
     document.body.appendChild(container);
   }
-
+  const nav = nav0;
+  container.classList.toggle("nav-mode", nav);
+  const item = { message, type, ms: toastDuration(message, duration) };
+  if (nav && toastShown && toastShown.el.isConnected) {
+    if ((TOAST_RANK[type] || 1) > (TOAST_RANK[toastShown.type] || 1)) { clearTimeout(toastShown.timer); toastShown.el.remove(); toastShown = null; }
+    else { toastQueue.push(item); if (toastQueue.length > 3) toastQueue.shift(); return; }
+  }
+  renderToast(container, item);
+}
+function renderToast(container, item) {
   const toast = document.createElement("div");
-  toast.className = `tesla-toast ${type}`;
+  toast.className = `tesla-toast ${item.type}`;
   const iconSpan = document.createElement("span");
-  iconSpan.textContent = type === 'error' ? '⚠️' : type === 'success' ? '✅' : 'ℹ️';
+  // a message that starts with its own emoji (most of them) gets no second icon
+  iconSpan.textContent = /^[^\p{L}\p{N}"„(]/u.test(String(item.message || "")) ? "" : item.type === "error" || item.type === "warning" ? "⚠️" : item.type === "success" ? "✅" : "ℹ️";
   const msgSpan = document.createElement("span");
-  msgSpan.textContent = message; // AUDIT FIX: textContent, never innerHTML (XSS)
-  toast.append(iconSpan, document.createTextNode(" "), msgSpan);
+  msgSpan.textContent = item.message; // AUDIT FIX: textContent, never innerHTML (XSS)
+  if (iconSpan.textContent) toast.append(iconSpan, document.createTextNode(" "));
+  toast.append(msgSpan);
   container.appendChild(toast);
-
-  setTimeout(() => {
+  const rec = { el: toast, type: item.type, timer: 0 };
+  toastShown = rec;
+  rec.timer = setTimeout(() => {
     toast.style.opacity = "0";
     toast.style.transition = "opacity 0.3s ease";
-    setTimeout(() => toast.remove(), 300);
-  }, duration);
+    setTimeout(() => {
+      toast.remove();
+      if (toastShown === rec) toastShown = null;
+      const next = toastQueue.shift();
+      if (next) { container.classList.toggle("nav-mode", toastNavigating()); renderToast(container, next); }
+    }, 300);
+  }, item.ms);
 }
+window.toastDuration = toastDuration;
 window.showToast = showToast;
 
 async function requestWakeLock() {
@@ -2415,7 +2545,14 @@ function initEventListeners() {
     showToast(m === "all" ? "🔊 ხმა: ყველაფერი" : m === "alerts" ? "⚠️ ხმა: მხოლოდ გაფრთხილებები" : "🔇 ხმა გამორთულია", "info", 1800);
   });
 
-  document.getElementById("btn-cancel-route").addEventListener("click", cancelNavigation);
+  // v3.10.157 (65): ✕ ends the navigation, and for 6 s a "↩ გაგრძელება" button brings it back (an accidental tap while driving)
+  document.getElementById("btn-cancel-route").addEventListener("click", (e) => {
+    if (e) e.stopPropagation();
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("tesla_nav_active_route") || "null"); } catch (_) {}
+    cancelNavigation();
+    if (saved && saved.dest && isFinite(saved.dest.lat)) showResumeButton(saved);
+  });
 
   // Route Preview Buttons (Tesla GO and Cancel)
   const btnStartGo = document.getElementById("btn-start-go");
