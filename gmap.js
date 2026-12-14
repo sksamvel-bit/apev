@@ -1481,7 +1481,9 @@
   function trimPassed(pos, coords, i) {
     if (!S.selLines || !coords[i + 1]) return;
     const now = Date.now();
-    if (i === S.trimSeg && now - (S.trimAt || 0) < 3000) return;
+    // v3.10.159 (audit #9): a new segment redrew the whole rest of the route at once; on a highway's dense polyline that was
+    // about every fix. Now at most every 1.5 s on a new segment (3 s on the same one).
+    if (now - (S.trimAt || 0) < (i === S.trimSeg ? 3000 : 1500)) return;
     S.trimSeg = i; S.trimAt = now;
     const a = coords[i], b = coords[i + 1], t = Math.max(0, Math.min(1, segT(a, b, pos)));
     const at = { lat: a.lat + t * (b.lat - a.lat), lng: a.lng + t * (b.lng - a.lng) };

@@ -244,7 +244,7 @@ ok(/GOOGLE_MAPS_KEY/.test(srv) && !/PUBLIC_AUTH_PATHS[^;]*gmaps-config/.test(srv
     { navigationInstruction: { instructions: 'მოუხვიეთ მარჯვნივ {2/}' }, startLocation: { latLng: { latitude: 1, longitude: 2 } } }] }] }] });
   ok(r[0].steps[0].text === 'გააგრძელეთ პირდაპირ ვაჟა-ფშაველას გამზირი-ით' && r[0].steps[1].text === 'მოუხვიეთ მარჯვნივ', 'v3.10.99: "{1/}" placeholder removed from Google turn text');
   ok(/function trimPassed\([\s\S]*?setPath\(path\)/.test(src) && /nr\.d <= OFF_ROUTE_M\) \{\s*trimPassed\(pos, rt\.coords, nr\.i\)/.test(src), 'v3.10.99: chosen route line starts at the car (driven part hidden), only while on the route');
-  ok(/i === S\.trimSeg && now - \(S\.trimAt \|\| 0\) < 3000/.test(src), 'v3.10.99: setPath throttled (new segment or every 3 s)');
+  ok(/now - \(S\.trimAt \|\| 0\) < \(i === S\.trimSeg \? 3000 : 1500\)/.test(src), 'v3.10.159: setPath throttled (new segment at most every 1.5 s, same segment every 3 s)');
 }
 
 // v3.10.150 (car photo): the jam / slow colour line the car is inside is cut at the car; passed ones hidden; ones ahead untouched

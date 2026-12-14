@@ -621,14 +621,18 @@ class RoutingEngine {
         if (dLat < 0.00012 && dLng < 0.00015) movedEnough = false; // ~15m
       }
 
+      // v3.10.159 (audit #8): above ~45 km/h "moved 15 m" was true on every fix, so both route lines were rebuilt and sent to
+      // MapLibre's worker once a second (and built for nothing while Google mode hides this map). Now at most every 1.5 s, and
+      // while hidden only the position is kept; the lines are built once when the map shows again.
       if (segChanged || movedEnough) {
         this.lastTrimSegIndex = bestSegIndex;
         this.lastTrimPos = { lat: currentLatLng.lat, lng: currentLatLng.lng };
-
-        const passedPart = coords.slice(0, bestSegIndex + 1);
-        passedPart.push([currentLatLng.lat, currentLatLng.lng]);
-        const upcomingPart = [[currentLatLng.lat, currentLatLng.lng], ...coords.slice(bestSegIndex + 1)];
-        this.setRouteData(upcomingPart, passedPart);
+        this._trimPending = { idx: bestSegIndex, pos: { lat: currentLatLng.lat, lng: currentLatLng.lng } };
+      }
+      const trimNow = Date.now();
+      if (this._trimPending && !this.mapHidden && trimNow - (this.lastTrimAt || 0) >= 1500) {
+        this.lastTrimAt = trimNow;
+        this.drawTrim();
       }
 
       // Off-route check: > 38 meters deviation for 3 consecutive GPS updates
@@ -876,6 +880,7 @@ class RoutingEngine {
   }
 
   clearRoute() {
+    this._trimPending = null; this.lastTrimAt = 0;
     this._routeGen = (this._routeGen || 0) + 1;   // v3.10.158: a cancel wins over a route answer still on its way
     if (this.isNavigating && !this._navQuiet) this.emitNav("stop");   // a reroute replaces the route: same trip, no stop/start
     this.isNavigating = false;
@@ -902,7 +907,18 @@ class RoutingEngine {
    *  the line and re-rendered the hidden map on the MCU2); the latest geometry is drawn once when the map shows again. */
   setMapHidden(on) {
     this.mapHidden = !!on;
-    if (!this.mapHidden) this.pushRouteData();
+    if (!this.mapHidden) { if (this._trimPending) this.drawTrim(); else this.pushRouteData(); }
+  }
+
+  /** v3.10.159: builds the passed / upcoming lines for the last kept progress point and draws them. */
+  drawTrim() {
+    const t = this._trimPending, coords = this.activeRoute && this.activeRoute.coordinates;
+    this._trimPending = null;
+    if (!t || !coords) return;
+    const passedPart = coords.slice(0, t.idx + 1);
+    passedPart.push([t.pos.lat, t.pos.lng]);
+    const upcomingPart = [[t.pos.lat, t.pos.lng], ...coords.slice(t.idx + 1)];
+    this.setRouteData(upcomingPart, passedPart);
   }
 
   pushRouteData() {

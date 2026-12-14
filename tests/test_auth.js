@@ -154,6 +154,12 @@ async function up() { for (let i = 0; i < 50; i++) { await wait(200); if ((await
   ok(ml.status === 200 && ml.json && ml.json.lat === 41.7, 'maps link with the connected car\'s code works without a PIN');
   ok((await req('GET', '/api/search?q=a&code=' + CODE)).status === 200, 'search with the connected car\'s code works without a PIN');
   ok((await req('GET', '/api/chargers/live?code=' + CODE)).status === 401, 'the code opens only search and maps link, nothing else');
+  // v3.10.159 (audit #5): trip plans from the phone only for a code a signed-in car has used (no store writes for made-up codes)
+  const plan = (code) => ({ code, data: { lat: 41.7, lng: 44.8, name: 'x', departAt: Date.now() + 3600000 } });
+  ok((await req('POST', '/api/session/plan', { body: plan('MADEUPCODE000000') })).status === 403, 'plan for a made-up code: 403, nothing stored');
+  ok((await req('POST', '/api/session/plan', { body: plan(CODE) })).status === 200, 'plan for the signed-in car\'s code: stored');
+  ok(((await req('GET', '/api/session/plan?code=' + CODE)).json || {}).plan, 'the phone reads it back');
+  ok((await req('DELETE', '/api/session/plan?code=MADEUPCODE000000')).status === 200, 'deleting a plan that is not there: ok, no write');
   sse.destroy();
 
   // ---- v3.10.67 (audit M2): a flood of wrong PINs from many addresses must not lock the owner out ----

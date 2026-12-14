@@ -448,8 +448,11 @@
         if (!autoSetting) {   // the owner typed it: compare with what the last trip took by our estimate
           let a = null; try { a = JSON.parse(ls(AUTO_KEY) || "null"); } catch (_) {}
           ls(AUTO_KEY, null);
-          if (a && Date.now() - a.t < 6 * 3600e3 && a.from - a.to >= 5) {
-            const ratio = Math.max(0.5, Math.min(2, (a.from - be.currentSoC) / (a.from - a.to)));
+          // v3.10.159 (audit #10): only a reading that fits a drive (below the start %, at most twice our estimate used) teaches
+          // the factor. A higher % typed after charging gave a negative ratio, clamped to 0.5, and pulled the factor down each time.
+          const used = a ? a.from - be.currentSoC : NaN;
+          if (a && Date.now() - a.t < 6 * 3600e3 && a.from - a.to >= 5 && used > 0 && used <= 2 * (a.from - a.to)) {
+            const ratio = Math.max(0.5, Math.min(2, used / (a.from - a.to)));
             const f = calFactor(), nf = Math.max(0.7, Math.min(1.5, f * 0.7 + f * ratio * 0.3));
             ls(CAL_KEY, nf.toFixed(3));
           }

@@ -507,7 +507,23 @@ class SpeedLimitEngine {
         pts: el.geometry.map(g => [g.lat, g.lon])
       });
     }
+    for (const w of ways) SpeedLimitEngine.wayBox(w);
     return { t: Date.now(), ways };
+  }
+
+  /** v3.10.159 (audit #6): the way's bounding box [minLat, minLng, maxLat, maxLng], made once (also for a tile built elsewhere). */
+  static wayBox(w) {
+    if (w.bb) return w.bb;
+    let a = 90, b = 180, c = -90, d = -180;
+    for (const p of w.pts) { if (p[0] < a) a = p[0]; if (p[0] > c) c = p[0]; if (p[1] < b) b = p[1]; if (p[1] > d) d = p[1]; }
+    return (w.bb = [a, b, c, d]);
+  }
+
+  /** v3.10.159 (audit #6): is (lat, lng) within padM metres of the way's box? The lookups below ran over every segment of every
+   *  way in the tile (2-6 times a second while navigating); most ways are far away and are skipped by this test. */
+  static nearBox(w, lat, lng, padM, kx) {
+    const bb = w.bb || SpeedLimitEngine.wayBox(w), pl = padM / 110540, pg = padM / kx;
+    return lat >= bb[0] - pl && lat <= bb[2] + pl && lng >= bb[1] - pg && lng <= bb[3] + pg;
   }
 
   /** "60", "60 km/h", "30 mph", "GE:urban" -> { limit, confidence } | null ("none", "signals", "60;80" ... -> null) */
@@ -531,6 +547,7 @@ class SpeedLimitEngine {
     const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 110540;
     let best = null;
     for (const w of tile.ways) {
+      if (!SpeedLimitEngine.nearBox(w, lat, lng, this.osmMatchMeters, kx)) continue;
       const pts = w.pts;
       for (let k = 0; k < pts.length - 1; k++) {
         const ax = (pts[k][1] - lng) * kx, ay = (pts[k][0] - lat) * ky;
@@ -574,11 +591,17 @@ class SpeedLimitEngine {
     const out = [], re = this.routingEngine;
     if (!(re && re.isNavigating && re.activeRoute && re.cumDist && re.cumDist.length && typeof re.progressMeters === "function")) return out;
     const coords = re.activeRoute.coordinates, cum = re.cumDist, prog = re.progressMeters({ lat, lng });
+    // v3.10.159 (audit #7): the exact point `ahead` m on (interpolated, not the next polyline vertex, which may be far past it or
+    // sit on a junction node shared with a crossing street) plus the route's heading there, so the lookup keeps to our road.
     let k = 0;
     for (const ahead of aheads) {   // aheads ascending: one pass
       const target = prog + ahead;
-      while (k < cum.length - 1 && cum[k] < target) k++;
-      if (cum[k] >= target && coords[k]) out.push({ lat: coords[k][0], lng: coords[k][1], ahead });
+      while (k < cum.length - 2 && cum[k + 1] < target) k++;
+      if (!(cum[k + 1] >= target) || !coords[k] || !coords[k + 1]) continue;
+      const a = coords[k], b = coords[k + 1], seg = cum[k + 1] - cum[k], f = seg > 0 ? Math.max(0, Math.min(1, (target - cum[k]) / seg)) : 0;
+      const kx = Math.cos(a[0] * Math.PI / 180);
+      const heading = (Math.atan2((b[1] - a[1]) * kx, b[0] - a[0]) * 180 / Math.PI + 360) % 360;
+      out.push({ lat: a[0] + f * (b[0] - a[0]), lng: a[1] + f * (b[1] - a[1]), ahead, heading });
     }
     return out;
   }
@@ -594,9 +617,9 @@ class SpeedLimitEngine {
     const cur = this.currentLimit;
     if (typeof cur === "number" && cur > 0) {
       const heading = this.osmHeading;
-      this.osmHeading = null;
       try {
         for (const sp of this.routeAhead(lat, lng, [100, 200, 300, 400, 500, 600])) {
+          this.osmHeading = isFinite(sp.heading) ? sp.heading : null;   // v3.10.159: the route's own direction there (not a crossing street)
           const w = this.osmLookup(sp.lat, sp.lng);
           if (w && w.confidence === "confirmed" && w.limit != null && w.limit <= cur - 10) { found = { limit: w.limit, ahead: sp.ahead }; break; }
           if (w && w.limit != null && w.limit !== cur) break;   // a different (higher or estimated) limit comes first: nothing to say
@@ -624,6 +647,7 @@ class SpeedLimitEngine {
     const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 110540;
     const diff = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180);
     for (const w of tile.ways) {
+      if (!SpeedLimitEngine.nearBox(w, lat, lng, maxM, kx)) continue;
       const pts = w.pts;
       for (let k = 0; k < pts.length - 1; k++) {
         const ax = (pts[k][1] - lng) * kx, ay = (pts[k][0] - lat) * ky, bx = (pts[k + 1][1] - lng) * kx, by = (pts[k + 1][0] - lat) * ky;
@@ -675,7 +699,7 @@ class SpeedLimitEngine {
     const spots = [{ lat, lng, ahead: 0 }].concat(this.routeAhead(lat, lng, [250, 500]));
     const heading = this.osmHeading;
     for (const sp of spots) {
-      if (sp.ahead) this.osmHeading = null;
+      if (sp.ahead) this.osmHeading = isFinite(sp.heading) ? sp.heading : null;   // v3.10.159: the route's direction there
       const w = this.osmLookup(sp.lat, sp.lng);
       this.osmHeading = heading;
       if (!w) continue;
@@ -716,7 +740,7 @@ class SpeedLimitEngine {
     const spots = [{ lat, lng, ahead: 0 }].concat(this.routeAhead(lat, lng, [150, 300, 500]));
     const heading = this.osmHeading;
     for (const sp of spots) {
-      if (sp.ahead) this.osmHeading = null;   // a point on the route: no heading preference there
+      if (sp.ahead) this.osmHeading = isFinite(sp.heading) ? sp.heading : null;   // v3.10.159: the route's direction there
       const w = this.osmLookup(sp.lat, sp.lng);
       this.osmHeading = heading;
       if (!w || !w.unpaved) continue;
@@ -751,6 +775,7 @@ class SpeedLimitEngine {
     if (tile && tile.ways && tile.ways.length > 0) {
       const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 110540;
       for (const w of tile.ways) {
+        if (!SpeedLimitEngine.nearBox(w, lat, lng, maxDistanceMeters, kx)) continue;
         const pts = w.pts;
         for (let k = 0; k < pts.length - 1; k++) {
           const ax = (pts[k][1] - lng) * kx, ay = (pts[k][0] - lat) * ky;

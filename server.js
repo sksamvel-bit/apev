@@ -2453,6 +2453,8 @@ const server = http.createServer((req, res) => {
     }
     const clientSet = sessions.get(code);
     clientSet.add(res);
+    // v3.10.159 (audit #5): a signed-in car's code is known to the server (a plan may be written for it, also after the car left)
+    { const ak = accountKey(req); if (ak && !sessionOwner.has(code)) { if (sessionOwner.size > 2000) sessionOwner.clear(); sessionOwner.set(code, ak); } }
 
     sendSSE(res, 'init', { status: 'listening', code: code });
 
@@ -2477,8 +2479,14 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/session/plan') {
     const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
     const now = Date.now();
-    if (req.method === 'POST') {
+    // v3.10.159 (audit #5): this path is public (the phone has no PIN), so a write needs a code a signed-in car has used
+    // (or that already has a plan), stays under the shared Upstash daily write cap, and DELETE is rate limited too.
+    // Before, anyone could write 43k times a day with made-up codes and fill all 1000 plan slots.
+    const knownCode = (c) => sessionOwner.has(c) || (sessions.has(c) && sessions.get(c).size > 0) || !!(tripPlans && tripPlans[c]);
+    if (req.method === 'POST' || req.method === 'DELETE') {
       if (searchRateLimited(clientIp(req))) return send(429, { error: 'rate' });
+    }
+    if (req.method === 'POST') {
       let body = '';
       req.setEncoding('utf8');
       req.on('data', (c) => { body += c; if (body.length > MAX_BODY) req.destroy(); });
@@ -2490,6 +2498,8 @@ const server = http.createServer((req, res) => {
         if (!CODE_RE.test(code) || !plan) return send(400, { error: 'bad-plan' });
         await loadPlans();
         prunePlans(now);
+        if (!knownCode(code)) return send(403, { error: 'unknown-code' });
+        if (!extraWriteAllowed()) return send(503, { error: 'write-cap' });
         if (!tripPlans[code] && Object.keys(tripPlans).length >= MAX_PLANS) return send(503, { error: 'full' });
         tripPlans[code] = plan;
         await savePlans();
@@ -2501,7 +2511,11 @@ const server = http.createServer((req, res) => {
     if (!CODE_RE.test(code)) return send(400, { error: 'bad-code' });
     loadPlans().then(async () => {
       prunePlans(now);
-      if (req.method === 'DELETE') { delete tripPlans[code]; await savePlans(); return send(200, { success: true }); }
+      if (req.method === 'DELETE') {
+        if (!tripPlans[code]) return send(200, { success: true });   // nothing to delete: no store write
+        if (!extraWriteAllowed()) return send(503, { error: 'write-cap' });
+        delete tripPlans[code]; await savePlans(); return send(200, { success: true });
+      }
       send(200, { plan: tripPlans[code] || null });
     });
     return;

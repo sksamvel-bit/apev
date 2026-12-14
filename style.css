@@ -629,12 +629,25 @@ html, body {
 
 .traffic-signal-alert.active {
   display: flex;
+  position: relative;
+}
+
+/* v3.10.159 (audit #11): the pulse was a border-color animation (a repaint every frame while the banner shows, often in a city);
+   now a bright border on a pseudo-element whose opacity pulses, which the GPU composites without repainting. */
+.traffic-signal-alert.active::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border: 1px solid rgba(245, 158, 11, 0.9);
+  border-radius: 8px;
+  pointer-events: none;
+  opacity: 0;
   animation: pulse-banner 2s infinite ease-in-out;
 }
 
 @keyframes pulse-banner {
-  0%, 100% { border-color: rgba(245, 158, 11, 0.4); }
-  50% { border-color: rgba(245, 158, 11, 0.9); }
+  0%, 100% { opacity: 0; }
+  50% { opacity: 1; }
 }
 
 .traffic-signal-icon-svg {
@@ -1003,16 +1016,11 @@ html, body {
   animation: pulse-overspeed 0.8s infinite alternate ease-in-out;
 }
 
+/* v3.10.159 (audit #11): only transform pulses now (composited on the GPU). The box-shadow and border-color in the keyframes
+   repainted the badge and its glow every frame for as long as the driver was over the limit; the glow stays, static. */
 @keyframes pulse-overspeed {
-  from {
-    transform: scale(1);
-    border-color: #e11d48;
-  }
-  to {
-    transform: scale(1.12);
-    border-color: #ff0033;
-    box-shadow: 0 0 18px rgba(255, 0, 51, 1), 0 0 30px rgba(255, 0, 51, 0.6);
-  }
+  from { transform: scale(1); }
+  to { transform: scale(1.12); }
 }
 
 /* FLOATING CONTROLS DOCK (Right Side - Automotive Touch Strip) */
