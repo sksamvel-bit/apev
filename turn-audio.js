@@ -76,6 +76,9 @@
     return null;
   }
 
+  /** v3.10.160 (91): the prompt without its ", შემდეგ …" tail. */
+  function thenHead(text) { return String(text || "").split(/,\s*შემდეგ\s/)[0]; }
+
   class TurnAudioEngine {
     constructor(options = {}) {
       this.basePath = options.basePath || BASE_AUDIO_PATH;
@@ -93,7 +96,9 @@
      */
     resolveAudio(text) {
       if (!text || typeof text !== "string") return [];
-      const t = text.trim().replace(/\s+/g, " ");
+      // v3.10.160 (91): "…მარჯვნივ, შემდეგ მარცხნივ": the clip is chosen from the turn itself, never from the "then" part
+      // (the whole text used to be searched, so a right turn could play the left clip)
+      const t = thenHead(text.trim().replace(/\s+/g, " "));
       const p = this.basePath;
       if (/^მარშრუტი დაწყებულია/.test(t)) return [p + "route_started.mp3"];
       if (/მიხვედით|დანიშნულების ადგილზე/.test(t)) return [p + "arrive.mp3"];
@@ -196,6 +201,7 @@
     TurnAudioEngine,
     snapDistance,
     maneuverOf,
+    thenHead,
     MANEUVER_MAP,
     COMBINED_MAP,
     DISTANCE_MAP

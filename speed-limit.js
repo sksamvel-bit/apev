@@ -318,8 +318,18 @@ class SpeedLimitEngine {
 
     const alarmAllowed = this.currentConfidence === "confirmed" ||
       (this.OVERSPEED_ON_ESTIMATE && this.currentConfidence === "estimate");
-    const isOverspeeding = alarmAllowed && (typeof this.currentLimit === "number" && this.currentLimit > 0) &&
-      currentSpeedKmh > (this.currentLimit + 5);
+    const hasLimit = alarmAllowed && (typeof this.currentLimit === "number" && this.currentLimit > 0);
+    // v3.10.160 (103) hysteresis: red at limit +6 and above, back to normal only after 2 s at limit +2 or below. At 64-66 km/h
+    // in a 60 zone the badge no longer flips every second, and the chime's ISA delay does not restart at each dip.
+    const now = Date.now();
+    let isOverspeeding;
+    if (!hasLimit) { isOverspeeding = false; this._calmSince = null; }
+    else if (currentSpeedKmh > this.currentLimit + 5) { isOverspeeding = true; this._calmSince = null; }
+    else if (this._speedingShown && currentSpeedKmh > this.currentLimit + 2) { isOverspeeding = true; this._calmSince = null; }
+    else if (this._speedingShown) {
+      if (this._calmSince == null) this._calmSince = now;
+      isOverspeeding = now - this._calmSince < 2000;
+    } else isOverspeeding = false;
 
     this.badgeEl.classList.toggle("speeding", isOverspeeding);
     if (this._speedingShown !== isOverspeeding) {
@@ -328,7 +338,7 @@ class SpeedLimitEngine {
       const hud = this.badgeEl.closest ? this.badgeEl.closest(".car-hud-stats") : null;
       if (hud) hud.classList.toggle("overspeed", isOverspeeding);
     }
-    this.overspeedChime(isOverspeeding, Date.now(), currentSpeedKmh, this.currentLimit);
+    this.overspeedChime(isOverspeeding, now, currentSpeedKmh, this.currentLimit);
   }
 
   /**
@@ -710,7 +720,8 @@ class SpeedLimitEngine {
       for (const k of kinds) {
         // OSM splits one avenue / mountain road into many short ways: the road's NAME is the key (+ 3 min per kind at least)
         const key = k.kind + ":" + (w.name || w.id) + ":" + (k.value || "");
-        if (now - (this._noteSeen.get(key) || 0) < 15 * 60000 || now - (this._noteSeen.get("kind:" + k.kind) || 0) < 3 * 60000) continue;
+        // v3.10.160 (102): a bus lane is told once per street per trip (2 h), not every 15 min
+        if (now - (this._noteSeen.get(key) || 0) < (k.kind === "bus" ? 120 : 15) * 60000 || now - (this._noteSeen.get("kind:" + k.kind) || 0) < 3 * 60000) continue;
         this._noteSeen.set(key, now);
         this._noteSeen.set("kind:" + k.kind, now);
         if (this._noteSeen.size > 300) this._noteSeen.delete(this._noteSeen.keys().next().value);

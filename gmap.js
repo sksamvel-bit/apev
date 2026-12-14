@@ -83,7 +83,53 @@
   }
 
   function osrmUrl(server, from, to) {
-    return server + from.lng + "," + from.lat + ";" + to.lng + "," + to.lat + "?overview=full&geometries=geojson&steps=false&alternatives=false";
+    return server + from.lng + "," + from.lat + ";" + to.lng + "," + to.lat + "?overview=full&geometries=geojson&steps=true&alternatives=false";   // v3.10.160 (93): with steps
+  }
+
+  /** v3.10.160 (93, 98): an OSRM maneuver as a Routes API maneuver name (one icon set and one voice for both routers). */
+  function osrmManeuver(type, modifier) {
+    const m = String(modifier || ""), side = /left/.test(m) ? "LEFT" : (/right/.test(m) ? "RIGHT" : "");
+    if (type === "depart") return "DEPART";
+    if (type === "arrive") return "ARRIVE";
+    if (type === "roundabout" || type === "rotary" || type === "roundabout turn" || type === "exit roundabout" || type === "exit rotary") return "ROUNDABOUT_" + (side || "RIGHT");
+    if (/uturn/.test(m)) return "UTURN_" + (side || "LEFT");
+    if (!side) return type === "merge" ? "MERGE" : "STRAIGHT";
+    if (type === "fork") return "FORK_" + side;
+    if (type === "on ramp" || type === "off ramp") return "RAMP_" + side;
+    if (type === "merge") return "MERGE";
+    if (/sharp/.test(m)) return "TURN_SHARP_" + side;
+    if (/slight/.test(m)) return "TURN_SLIGHT_" + side;
+    return "TURN_" + side;
+  }
+
+  /** v3.10.160 (93): Georgian text for a maneuver name, in the phrasing turn-audio.js has clips for. */
+  function maneuverText(man, name) {
+    const side = /LEFT/.test(man) ? "მარცხნივ" : "მარჯვნივ";
+    let t;
+    if (/^ROUNDABOUT/.test(man)) t = "შედით წრიულ მოძრაობაზე";
+    else if (/^UTURN/.test(man)) t = "მობრუნდით უკან";
+    else if (/^(FORK|RAMP)/.test(man)) t = "დარჩით " + side;
+    else if (/SLIGHT/.test(man)) t = "ოდნავ " + side;
+    else if (/^TURN/.test(man)) t = "მოუხვიეთ " + side;
+    else if (man === "MERGE") t = "შეუერთდით გზას";
+    else t = "იარეთ პირდაპირ";
+    return name ? t + ": " + name : t;
+  }
+
+  /** v3.10.160 (93): OSRM route steps as the { text, maneuver, distanceM, loc } steps the Google route uses, so the banner and
+   *  the voice keep working when the route came from OSRM (Google unavailable or over its cap). Start/arrival left out. */
+  function osrmSteps(legs) {
+    const out = [];
+    (legs || []).forEach((leg) => (leg && leg.steps || []).forEach((st) => {
+      const mv = st && st.maneuver, loc = mv && mv.location;
+      if (!mv || !Array.isArray(loc)) return;
+      const man = osrmManeuver(mv.type, mv.modifier);
+      if (man === "DEPART" || man === "ARRIVE") return;
+      if (man === "STRAIGHT" && !(mv.type === "turn" || mv.type === "end of road")) return;   // "continue" / "new name": nothing to do
+      const name = st.name && String(st.name).trim();
+      out.push({ text: maneuverText(man, name), maneuver: man, distanceM: Math.round(st.distance || 0), loc: { lat: loc[1], lng: loc[0] } });
+    }));
+    return out;
   }
 
   function summarizeRoute(durationSec, distanceM) {
@@ -146,6 +192,9 @@
   }
 
   function distToPolylineM(pt, line) { return nearestOnPolyline(pt, line).d; }
+
+  /** v3.10.160 (95): off-route fixes count only while moving (8+ km/h): standing GPS drift of 45-60 m used to reroute. */
+  function offRouteCounts(kmh) { return kmh >= 8; }
 
   function createOffRouteTracker(opts) {
     const o = opts || {};
@@ -269,13 +318,23 @@
 
   /** Voice prompt before a maneuver, same tiers as routing.js announceApproach (500/200/50 m; 800/300/80 m above 70 km/h).
    *  update() returns the text to say or null: each tier once per maneuver, only the closest when several are crossed at once. */
+  /** v3.10.160 (94): prompt distances by speed, so the first prompt comes ~20-35 s and the last ~4-7 s before the turn
+   *  (was 500/200/50 m or 800/300/80 m: at 110 km/h "now" came 2.6 s before the turn). Only distances with recorded clips. */
+  function voiceTiers(kmh) {
+    if (kmh > 100) return [800, 500, 200];
+    if (kmh > 70) return [800, 300, 100];
+    if (kmh >= 30) return [500, 200, 50];
+    return [300, 100, 50];
+  }
+
   function createVoiceCues() {
     let idx = -1, said = new Set();
     return {
       update(stepIdx, step, distM, speedKmh) {
         if (!step || !step.text || stepIdx <= 0 || !isFinite(distM)) return null;
+        if (/^(STRAIGHT|NAME_CHANGE|DEPART)$/.test(step.maneuver || "")) return null;   // v3.10.160 (94): "keep straight" is not said (the banner skips it too)
         if (stepIdx !== idx) { idx = stepIdx; said = new Set(); }
-        const tiers = speedKmh > 70 ? [800, 300, 80] : [500, 200, 50];
+        const tiers = voiceTiers(speedKmh);
         let crossed = -1;
         tiers.forEach((t, k) => { if (distM <= t && !said.has(k)) { said.add(k); crossed = k; } });
         if (crossed < 0) return null;
@@ -298,7 +357,14 @@
       /** v3.10.145: `snap` = { coords, cum, along } when the fix matched the route line (routeSnap): the arrow is drawn on
        *  the line and the dead reckoning runs along it, so it follows the bend instead of cutting it. */
       setFix(f, now, snap) {
-        fix = { lat: f.lat, lng: f.lng, headingDeg: f.headingDeg, speedMs: f.speedMs || 0, t: now, snap: snap && snap.coords && snap.cum && isFinite(snap.along) ? snap : null };
+        // v3.10.160 (86): turn rate between the last two fixes (deg/s, at most 30): off the route the heading keeps turning
+        // between fixes instead of stopping at each fix and jumping at the next (a "staircase")
+        let omega = 0;
+        if (fix && hasHeading(fix.headingDeg) && hasHeading(f.headingDeg) && (f.speedMs || 0) > 3) {
+          const dts = (now - fix.t) / 1000;
+          if (dts > 0.3 && dts < 2.5) omega = Math.max(-30, Math.min(30, util.shortestDelta(f.headingDeg, fix.headingDeg) / dts));
+        }
+        fix = { lat: f.lat, lng: f.lng, headingDeg: f.headingDeg, speedMs: f.speedMs || 0, t: now, omega, snap: snap && snap.coords && snap.cum && isFinite(snap.along) ? snap : null };
         if (!pos) { pos = { lat: f.lat, lng: f.lng }; if (hasHeading(f.headingDeg)) heading = util.normDeg(f.headingDeg); }
       },
       frame(now, dt) {
@@ -309,14 +375,23 @@
           const sn = fix.snap, along = sn.along + (fix.speedMs > 1 ? fix.speedMs * age / 1000 : 0);
           const pa = pointAlong(sn.coords, sn.cum, along, hint);
           hint = pa.i; tgt = { lat: pa.lat, lng: pa.lng };
-          if (fix.speedMs > 1 && pa.bearing != null) tgtHeading = pa.bearing;
-        } else if (fix.speedMs > 1 && hasHeading(fix.headingDeg)) { const a = util.advance(fix.lng, fix.lat, fix.headingDeg, fix.speedMs * age / 1000); tgt = { lat: a.lat, lng: a.lng }; }
+          if (fix.speedMs > 1) {
+            // v3.10.160 (86): aim at the line max(15 m, 1.2 s) ahead, not the bearing of the current segment: the heading
+            // changes a little every frame through a bend instead of in steps at each vertex of the line
+            const ah = pointAlong(sn.coords, sn.cum, along + Math.max(15, fix.speedMs * 1.2), pa.i);
+            const far = Math.abs(ah.lat - pa.lat) + Math.abs(ah.lng - pa.lng) > 1e-5;
+            if (far) tgtHeading = bearing(pa, ah); else if (pa.bearing != null) tgtHeading = pa.bearing;
+          }
+        } else if (fix.speedMs > 1 && hasHeading(fix.headingDeg)) {
+          const a = util.advance(fix.lng, fix.lat, fix.headingDeg, fix.speedMs * age / 1000); tgt = { lat: a.lat, lng: a.lng };
+          if (fix.omega && fix.speedMs > 3) tgtHeading = util.normDeg(fix.headingDeg + Math.max(-30, Math.min(30, fix.omega * age / 1000)));
+        }
         if (Math.abs(tgt.lat - pos.lat) > 0.003 || Math.abs(tgt.lng - pos.lng) > 0.003) pos = tgt;   // far jump (GPS just locked): snap
         else { const k = 1 - Math.exp(-dt / 220); pos = { lat: pos.lat + (tgt.lat - pos.lat) * k, lng: pos.lng + (tgt.lng - pos.lng) * k }; }
         let turning = false;
         if (hasHeading(tgtHeading)) {
           const d = util.shortestDelta(tgtHeading, heading);
-          if (Math.abs(d) > 0.2) { heading = util.normDeg(heading + d * (1 - Math.exp(-dt / (fix.speedMs > 3 ? 260 : 900)))); turning = true; }
+          if (Math.abs(d) > 0.2) { heading = util.normDeg(heading + d * (1 - Math.exp(-dt / (fix.speedMs > 3 ? 400 : 900)))); turning = true; }   // v3.10.160: 260 -> 400 ms, the target itself is smooth now
         }
         const moving = fix.speedMs > 1 || turning || Math.abs(tgt.lat - pos.lat) > 1e-7 || Math.abs(tgt.lng - pos.lng) > 1e-7;
         return { lat: pos.lat, lng: pos.lng, heading, moving };
@@ -1001,11 +1076,12 @@
       if (!S.lastMarker || meters(S.lastMarker, pos) >= 0.3) { S.carMarker.setPosition(pos); S.lastMarker = pos; }
       if (rot !== S.carRot) { S.carMarker.setIcon(markerIcon(rot)); S.carRot = rot; }
     }
-    if (!S.follow) { S.lastCam = null; gpuReset(); return; }
+    if (!S.follow) { S.lastCam = null; S.zoomTgt = null; gpuReset(); return; }
     const el = S.map.getDiv && S.map.getDiv();
     const gpu = S.gpuOn && headingUp && S.map.moveCamera && el;
     const h = ((el && el.clientHeight) || 800) / (gpu ? GPU_OVERSCAN : 1);   // the oversized div: use the visible height
-    const zoom = S.map.getZoom() || 16;
+    const zStep = gpu ? null : easedZoom(performance.now());
+    const zoom = zStep != null ? zStep : (S.map.getZoom() || 16);
     const center = aheadPoint(window.MapGL, pos, f.heading, zoom, h, 0.25);
     if (gpu) {
       const now = performance.now();
@@ -1027,10 +1103,10 @@
     gpuReset();
     const cam = { lat: center.lat, lng: center.lng, heading: headingUp ? f.heading : null };
     const halfPx = 0.5 * 156543.03392 * Math.cos(center.lat * Math.PI / 180) / Math.pow(2, zoom);
-    if (!cameraNeedsUpdate(S.lastCam, cam, halfPx, 1)) return;
+    if (zStep == null && !cameraNeedsUpdate(S.lastCam, cam, halfPx, 1)) return;
     S.lastCam = cam; S.camCount++;
-    if (headingUp && S.map.moveCamera) S.map.moveCamera({ center, heading: f.heading });
-    else S.map.setCenter(center);
+    if (headingUp && S.map.moveCamera) S.map.moveCamera(zStep != null ? { center, heading: f.heading, zoom: zStep } : { center, heading: f.heading });
+    else { S.map.setCenter(center); if (zStep != null) S.map.setZoom(zStep); }
   }
 
   /** v3.10.111 (Samvel): the compass turns with the map, so "N" always points north. Only a CSS rotation of a small SVG,
@@ -1120,7 +1196,7 @@
     S.lastFrame = ts;
     const f = S.glide.frame(performance.now(), dt);
     if (f) drawCar(f);
-    S.idle = f && f.moving ? 0 : S.idle + 1;
+    S.idle = (f && f.moving) || S.zoomTgt != null ? 0 : S.idle + 1;
     // the next frame is timed with setTimeout (no idle rAF wake-ups every 16 ms just to check the clock); sleeps when standing
     if (S.idle < 1500 / carFrameMs()) S.carTimer = setTimeout(() => { S.carTimer = null; S.raf = requestAnimationFrame(carLoop); }, Math.max(0, carFrameMs() - 8));
     else S.lastFrame = 0;
@@ -1159,7 +1235,21 @@
     const kmh = (fix.speedMs || 0) * 3.6 || window.currentSpeedKmhForLock || 0;
     const cur = S.map.getZoom() || 17;
     const z = autoZoom(kmh, cur);
-    if (z !== Math.round(cur)) S.map.setZoom(z);
+    if (z === Math.round(cur) || z === S.zoomTgt) return;
+    // v3.10.160 (87): on the heading-up vector map the zoom eases over 1.5 s inside the camera moves the glide already makes
+    // (no extra redraw); the classic raster map only has whole levels and keeps the plain step
+    if (S.vector && S.map.moveCamera && !S.gpuOn && !S.noZoomEase) { S.zoomFrom = cur; S.zoomTgt = z; S.zoomAt = performance.now(); wakeCar(); }
+    else S.map.setZoom(z);
+  }
+
+  /** v3.10.160 (87): the zoom for this frame while an ease runs (null when none): ease-in-out over 1.5 s. */
+  function easedZoom(now) {
+    if (S.zoomTgt == null) return null;
+    const k = Math.max(0, Math.min(1, (now - S.zoomAt) / 1500));
+    const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    const z = S.zoomFrom + (S.zoomTgt - S.zoomFrom) * e;
+    if (k >= 1) S.zoomTgt = null;
+    return z;
   }
 
   /** The latest fix from the main app: window.__carFix (GPS heading snapped to the road) or, as a fallback, window.currentPos. */
@@ -1189,7 +1279,8 @@
     const pos = { lat: fix.lat, lng: fix.lng };
     S.carPos = pos;
     let snap = null;
-    if (!S.navigating && S.glide) { S.glide.setFix(fix, performance.now()); wakeCar(); }
+    const fixT = isFinite(fix.t) ? fix.t : performance.now();   // v3.10.160 (85): the fix's own arrival time, not the time we saw it
+    if (!S.navigating && S.glide) { S.glide.setFix(fix, fixT); wakeCar(); }
     if (S.navigating) {
       const rt = S.routes[S.routeIdx];
       S.carAlong = null;   // metres driven along the route; null while off it
@@ -1206,9 +1297,10 @@
           if (S.pace && total > 0) S.pace.add(Date.now(), (rt.durationSec || 0) * S.carAlong / total);
           if (routeSnap(nr.d, fix.headingDeg, fix.speedMs, bearing(rt.coords[nr.i], rt.coords[nr.i + 1] || rt.coords[nr.i]))) snap = { coords: rt.coords, cum: rt.cum, along: S.carAlong };
         }
-        if (S.offRouteTracker.update(nr.d, Date.now(), wrongWay(fix, rt.coords, nr.i))) reroute();
+        // v3.10.160 (95): standing (parking lot, lights) or crawling: GPS drift is not a missed turn: no off-route count
+        if (offRouteCounts(S.lastKmh) && S.offRouteTracker.update(nr.d, Date.now(), wrongWay(fix, rt.coords, nr.i))) reroute();
       }
-      if (S.glide) { S.glide.setFix(fix, performance.now(), snap); wakeCar(); }
+      if (S.glide) { S.glide.setFix(fix, fixT, snap); wakeCar(); }
       const left = S.carAlong != null && rt && rt.cum ? rt.cum[rt.cum.length - 1] - S.carAlong : null;
       if (S.place && S.place.loc && hasArrived(meters(pos, S.place.loc), left)) {
         emitNav("arrive", { pos });
@@ -1579,7 +1671,7 @@
         const j = await r.json();
         const rt = j && j.routes && j.routes[0];
         if (rt && rt.geometry && Array.isArray(rt.geometry.coordinates)) {
-          return { coords: rt.geometry.coordinates.map((c) => ({ lat: c[1], lng: c[0] })), durationSec: rt.duration, distanceM: rt.distance };
+          return { coords: rt.geometry.coordinates.map((c) => ({ lat: c[1], lng: c[0] })), durationSec: rt.duration, distanceM: rt.distance, steps: osrmSteps(rt.legs) };
         }
       } catch (e) { lastErr = e; } finally { clearTimeout(timer); }
     }
@@ -1708,7 +1800,41 @@
     const e = etaInfo(remain, rt.cum[rt.cum.length - 1], rt.durationSec || 0, Date.now(), S.pace ? S.pace.pace() : 1);
     $("gmap-eta-time").textContent = e.arrive;
     $("gmap-eta-rest").textContent = e.dur + " · " + e.dist;
+    S.leftM = remain;
+    showSoc();
     el.classList.add("show");
+  }
+
+  /** v3.10.160 (104): % of the battery per km for the chosen car (its learned factor included), or null without the battery engine. */
+  function socPerKm() {
+    const be = typeof window !== "undefined" ? window.batteryEngine : null;
+    if (!be || typeof be.getModelConfig !== "function" || !isFinite(be.currentSoC)) return null;
+    const cfg = be.getModelConfig(), usable = cfg.usableKwh || cfg.batteryKwh;
+    const cal = typeof window.consumptionCalibration === "function" ? (Number(window.consumptionCalibration()) || 1) : 1;
+    return usable > 0 ? cfg.consumptionPer100Km / 100 * cal / usable * 100 : null;
+  }
+
+  /** v3.10.160 (104): the arrival % on the Google map (the estimate lived only on our map's route card). plan = { soc, arrive }:
+   *  set at the start from the whole route, a reroute adds the extra km (old km left -> new route), a % typed by the driver
+   *  moves it by the same amount. Flat road and the car's own factor only: an estimate, shown as "~". */
+  function socPlanStart(soc, rate, routeKm) { return isFinite(soc) && rate > 0 && isFinite(routeKm) ? { soc, arrive: soc - rate * routeKm } : null; }
+  function socPlanReroute(plan, rate, oldLeftKm, newKm) {
+    if (!plan || !(rate > 0) || !isFinite(oldLeftKm) || !isFinite(newKm)) return plan;
+    return { soc: plan.soc, arrive: plan.arrive - rate * (newKm - oldLeftKm) };
+  }
+  function socPlanSoc(plan, soc) { return plan && isFinite(soc) && soc !== plan.soc ? { soc, arrive: plan.arrive + soc - plan.soc } : plan; }
+  function showSoc() {
+    const el = $("gmap-eta-soc");
+    if (!el) return;
+    const be = typeof window !== "undefined" ? window.batteryEngine : null;
+    if (be) S.socPlan = socPlanSoc(S.socPlan, be.currentSoC);
+    if (!S.socPlan || /[?&]gsoc=0(&|$)/.test(location.search)) { if (el.textContent) el.textContent = ""; return; }
+    const a = Math.round(S.socPlan.arrive), txt = "🔋 ~" + a + "%";
+    if (el.textContent !== txt) {
+      el.textContent = txt;
+      const BE = window.BatteryEngine, st = BE && BE.statusOf ? BE.statusOf(a) : "ok";
+      el.classList.toggle("low", st === "low"); el.classList.toggle("critical", st === "critical");
+    }
   }
 
   function updateNavBanner() {
@@ -1868,9 +1994,12 @@
     try { if (typeof window !== "undefined" && window.dispatchEvent && typeof CustomEvent === "function") window.dispatchEvent(new CustomEvent("nav:" + type, { detail: Object.assign({ src: "google" }, detail || {}) })); } catch (_) {}
   }
 
-  function startNavigation() {
+  /** opts.resumed (v3.10.160, 96): carried on after a page reload (shift into R): no start voice, no weather line, no
+   *  zoom-out to the whole route; the driver is already on the way. */
+  function startNavigation(opts) {
     if (!S.routes.length) return;
-    S.navigating = true; S.follow = true; S.stepIdx = 0; S.segIdx = 0; S.carAlong = null;
+    const resumed = !!(opts && opts.resumed);
+    S.navigating = true; S.follow = true; S.stepIdx = 0; S.segIdx = 0; S.carAlong = null; S.leftM = null;
     // v3.10.104: remembered, so a page reload (the car browser reloads on shifting into R) carries on with the same destination
     saveNav();
     drawRoutes();   // v3.10.105: without the grey alternatives (a tap on one would switch the route while driving)
@@ -1878,12 +2007,13 @@
     S.pace = createPaceTracker();
     S.betterAt = Date.now(); S.betterChecks = 0; hideBetter();
     S.voice = createVoiceCues();
+    { const rate = socPerKm(), be = window.batteryEngine, rt = S.routes[S.routeIdx]; S.socPlan = rate && be && rt ? socPlanStart(be.currentSoC, rate, (rt.distanceM || 0) / 1000) : null; }   // v3.10.160 (104)
     prefetchSignals();
     window.__gmapNavigating = true;   // routing.js stays quiet: one voice at a time
     const first = S.routes[S.routeIdx] && S.routes[S.routeIdx].steps[0];
-    speak("მარშრუტი დაწყებულია." + (first && first.text ? " " + first.text : ""));
+    if (!resumed) speak("მარშრუტი დაწყებულია." + (first && first.text ? " " + first.text : ""));
     // v3.10.116: bad weather on the way, said once at the start (a safety prompt: "ყურადღება" = priority 1)
-    if (S.routeWeather && S.routeWeather.length) speak("ყურადღება, გზაზე " + S.routeWeather[0].replace(/^\S+\s/, "").replace(/\(≈ [^)]*\)/, "").trim());
+    if (!resumed && S.routeWeather && S.routeWeather.length) speak("ყურადღება, გზაზე " + S.routeWeather[0].replace(/^\S+\s/, "").replace(/\(≈ [^)]*\)/, "").trim());
     const layer = $("gmap-layer");
     if (layer) layer.classList.add("navigating");
     document.body.classList.add("gmap-navigating");
@@ -1892,9 +2022,9 @@
     S.map.setZoom(17);
     wakeCar();
     updateNavBanner();
-    if ((S.lastKmh || 0) < 5) enterOverview("park");   // v3.10.140: standing, the whole route until the car drives off
+    if (!resumed && (S.lastKmh || 0) < 5) enterOverview("park");   // v3.10.140: standing, the whole route until the car drives off
     const rt0 = S.routes[S.routeIdx];
-    emitNav("start", { dest: S.place && S.place.loc ? { lat: S.place.loc.lat, lng: S.place.loc.lng, name: S.place.name } : null, durSec: rt0 ? rt0.durationSec : null, distM: rt0 ? rt0.distanceM : null, from: S.carPos || null });
+    emitNav("start", { dest: S.place && S.place.loc ? { lat: S.place.loc.lat, lng: S.place.loc.lng, name: S.place.name } : null, durSec: rt0 ? rt0.durationSec : null, distM: rt0 ? rt0.distanceM : null, from: S.carPos || null, resumed });
   }
 
   /** Saves the running navigation; called on start and every 30 s while driving (the 10 min freshness above). */
@@ -1909,7 +2039,7 @@
     if (S.overview) exitOverview();   // v3.10.142: back to the 3D tilt and to following the car (the overview had both off)
     if (was) { try { localStorage.removeItem(NAV_KEY); } catch (_) {} }
     S.navigating = false;
-    S.carAlong = null;
+    S.carAlong = null; S.socPlan = null; S.leftM = null;
     if (was && S.map && S.routes.length) drawRoutes();   // the alternatives come back with the route card
     S.offRouteTracker = null;
     S.pace = null;
@@ -1938,9 +2068,11 @@
       } catch (ge) {
         console.warn("[GMap] Reroute Routes API:", ge && ge.message);
         const o = await fetchRoute(from, S.place.loc);
-        routes = [{ coords: o.coords, durationSec: o.durationSec, staticSec: o.durationSec, delaySec: 0, distanceM: o.distanceM, steps: [], source: "osrm" }];
+        routes = [{ coords: o.coords, durationSec: o.durationSec, staticSec: o.durationSec, delaySec: 0, distanceM: o.distanceM, steps: o.steps || [], source: "osrm" }];
         note = fallbackNote((ge && ge.code) || "");
       }
+      // v3.10.160 (104): the arrival % carries on from the old plan, plus the new route's extra km
+      if (S.socPlan && isFinite(S.leftM) && routes[0]) S.socPlan = socPlanReroute(S.socPlan, socPerKm(), S.leftM / 1000, (routes[0].distanceM || 0) / 1000);
       S.routes = routes;
       S.routeIdx = 0;
       S.stepIdx = 0;
@@ -1975,7 +2107,7 @@
     showPlace({ name: saved.name, address: saved.address, loc: { lat: saved.lat, lng: saved.lng } });
     await routeToPlace(undefined, "reload");
     if (!S.open || !S.place || !S.routes.length || S.navigating) return;
-    startNavigation();
+    startNavigation({ resumed: true });
     setStatus("ნავიგაცია გაგრძელდა: " + saved.name, 4000);
   }
 
@@ -2060,7 +2192,7 @@
       } catch (ge) {
         console.warn("[GMap] Routes API:", ge && ge.message);
         const o = await fetchRoute(from, S.place.loc);
-        routes = [{ coords: o.coords, durationSec: o.durationSec, staticSec: o.durationSec, delaySec: 0, distanceM: o.distanceM, steps: [], source: "osrm" }];
+        routes = [{ coords: o.coords, durationSec: o.durationSec, staticSec: o.durationSec, delaySec: 0, distanceM: o.distanceM, steps: o.steps || [], source: "osrm" }];
         note = fallbackNote((ge && ge.code) || "");
       }
       S.routes = routes; S.routeIdx = 0; S.stepIdx = 0;
@@ -2171,7 +2303,9 @@
       syncCar();
       updatePanelButtons();
       startDebugMeter();
-      S.timers.push(setInterval(syncCar, 250));
+      // v3.10.160 (85, 89): app.js hands every new fix over at once (__onCarFix); the poll is only a 1 s fallback (was 250 ms)
+      window.__onCarFix = () => { if (S.open && !S.fixQueued) { S.fixQueued = true; setTimeout(() => { S.fixQueued = false; syncCar(); }, 0); } };
+      S.timers.push(setInterval(syncCar, 1000));
       resumeSavedNav();
       setTimeout(checkPlannedTrip, 4000);   // v3.10.117: after a possible resumed navigation
       S.timers.push(setInterval(checkPlannedTrip, 600000));
@@ -2291,8 +2425,8 @@
     on("gmap-side-tab", "click", (e) => { e.stopPropagation(); setSideOpen(true); });
     on("gmap-fab-me", "click", (e) => { e.stopPropagation(); const me = $("gmap-btn-me"); if (me) me.click(); sideTick(); });
     { const side = document.querySelector("#gmap-layer .gmap-side"); if (side) side.addEventListener("click", () => { S.sideTouchAt = Date.now(); }, true); }
-    on("gmap-btn-zoom-in", "click", () => { if (!S.map) return; S.manualZoomAt = Date.now(); S.map.setZoom(S.map.getZoom() + 1); });
-    on("gmap-btn-zoom-out", "click", () => { if (!S.map) return; S.manualZoomAt = Date.now(); S.map.setZoom(S.map.getZoom() - 1); });
+    on("gmap-btn-zoom-in", "click", () => { if (!S.map) return; S.manualZoomAt = Date.now(); S.zoomTgt = null; S.map.setZoom(Math.round(S.map.getZoom()) + 1); });
+    on("gmap-btn-zoom-out", "click", () => { if (!S.map) return; S.manualZoomAt = Date.now(); S.zoomTgt = null; S.map.setZoom(Math.round(S.map.getZoom()) - 1); });
     on("gmap-btn-me", "click", () => {
       if (!S.map) return;
       if (S.overview) { exitOverview(); return; }   // v3.10.140
@@ -2409,6 +2543,7 @@
     if (S.gdpr) { try { Object.defineProperty(window, "devicePixelRatio", { get: () => S.gdpr, configurable: true }); } catch (_) {} }
     S.forceTraffic = /[?&]gtraffic=1(&|$)/.test(q);   // v3.10.124 (test): traffic on although the default is off
     S.noAutoZoom = /[?&]gzoom=0(&|$)/.test(q);
+    S.noZoomEase = /[?&]gzoomease=0(&|$)/.test(q);   // v3.10.160 (87): ?gzoomease=0 = the old one-step zoom
     S.noTrafficAuto = /[?&]gtrafficauto=0(&|$)/.test(q);   // v3.10.123: keep the traffic layer while driving fast
     const gzl = /[?&]gzoom=(1[4-9]|20)(&|$)/.exec(q);   // v3.10.123 (test): ?gzoom=N fixes the zoom at N (14..20)
     if (gzl) { S.noAutoZoom = true; S.fixedZoom = parseInt(gzl[1], 10); }
@@ -2437,7 +2572,7 @@
     } else { document.body.classList.remove("gmap-loading"); needOurMap(); }   // v3.10.133: no Google map at the start: no logo
   }
 
-  const api = { init, open, close, isOpen: () => S.open, isEnabled: () => S.enabled, camMoves: () => S.camCount, firstTilesMs: () => S.firstTilesMs || null, isVector: () => !!S.vector, tilt: () => (S.map && S.map.getTilt ? Math.round(S.map.getTilt() || 0) : 0), renderType: () => (S.map && S.map.getRenderingType ? String(S.map.getRenderingType() || "") : ""), gpuOn: () => !!S.gpuOn, mainMapIsGoogle, MAIN_MAP_KEY, selectMap, lookOf, placesHidden: () => cleanOn(), togglePlaces, look: () => S.look || "3d", shownMap, currentMainMap, MAP_KINDS, gpuPlan, openWithQuery, openWithDestination, focusPlace, SIDE_PROXIES, mapKey, distToPolylineM, nearestOnPolyline, createOffRouteTracker, createVoiceCues, nearestChargers, createCarGlide, aheadPoint, mapOptions, cameraNeedsUpdate, createFpsMeter, createTrafficGovernor, scaledBoxStyle, capText, warnText, decodePolyline, parseRoutesResponse, routesRequestBody, nextStepIndex, fmtDist, hazardLine, whenText, planState, nearForm, routeWeatherPoints, weatherHazard, hazardText, addRecent, thenPhrase, thenIsClose, autoZoom, sideShouldHide, maneuverIcon, routeCum, remainingOnRoute, etaInfo, pointAlong, routeSnap, slowStretches, wrongWay, routeOverlap, pickBetter, remapSpeeds, createPaceTracker, liveRemainSec, SNAP_M, stepAlongs, nextStepAlong, distToStep, hasArrived, parseSavedNav, buildLoaderUrl, createDebouncer, osrmUrl, summarizeRoute, mapStyles, bearing, meters, CATEGORIES };
+  const api = { init, open, close, isOpen: () => S.open, isEnabled: () => S.enabled, camMoves: () => S.camCount, firstTilesMs: () => S.firstTilesMs || null, isVector: () => !!S.vector, tilt: () => (S.map && S.map.getTilt ? Math.round(S.map.getTilt() || 0) : 0), renderType: () => (S.map && S.map.getRenderingType ? String(S.map.getRenderingType() || "") : ""), gpuOn: () => !!S.gpuOn, mainMapIsGoogle, MAIN_MAP_KEY, selectMap, lookOf, placesHidden: () => cleanOn(), togglePlaces, look: () => S.look || "3d", shownMap, currentMainMap, MAP_KINDS, gpuPlan, openWithQuery, openWithDestination, focusPlace, SIDE_PROXIES, mapKey, distToPolylineM, nearestOnPolyline, createOffRouteTracker, createVoiceCues, nearestChargers, createCarGlide, aheadPoint, mapOptions, cameraNeedsUpdate, createFpsMeter, createTrafficGovernor, scaledBoxStyle, capText, warnText, decodePolyline, parseRoutesResponse, routesRequestBody, nextStepIndex, fmtDist, hazardLine, whenText, planState, nearForm, routeWeatherPoints, weatherHazard, hazardText, addRecent, thenPhrase, thenIsClose, autoZoom, sideShouldHide, maneuverIcon, routeCum, remainingOnRoute, etaInfo, pointAlong, routeSnap, slowStretches, wrongWay, routeOverlap, pickBetter, remapSpeeds, createPaceTracker, liveRemainSec, SNAP_M, stepAlongs, nextStepAlong, distToStep, hasArrived, parseSavedNav, buildLoaderUrl, createDebouncer, osrmUrl, voiceTiers, offRouteCounts, socPlanStart, socPlanReroute, socPlanSoc, osrmManeuver, maneuverText, osrmSteps, summarizeRoute, mapStyles, bearing, meters, CATEGORIES };
   if (typeof document !== "undefined") {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => init());
     else init();

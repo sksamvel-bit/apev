@@ -189,6 +189,17 @@ class RoutingEngine {
     return this.applyRoute(data.routes, 0, start, end, endLatLng, autoStart, opts, wantAlt);
   }
 
+  /** v3.10.160 (104): the arrival % after a reroute: the old arrival minus the energy of the extra km (old route's factor:
+   *  climb, cold, calibration). null when there is nothing to carry over. */
+  static carryBattery(oldBi, oldLeftKm, newKm, be) {
+    if (!oldBi || !isFinite(oldBi.arrivalSoC) || !isFinite(oldLeftKm) || !isFinite(newKm) || !be || typeof be.getModelConfig !== "function") return null;
+    const cfg = be.getModelConfig(), usable = cfg.usableKwh || cfg.batteryKwh;
+    const dKwh = (newKm - oldLeftKm) * cfg.consumptionPer100Km / 100 * (oldBi.factor || 1);
+    const arrival = Math.round(oldBi.arrivalSoC - dKwh / usable * 100);
+    const BE = typeof BatteryEngine !== "undefined" ? BatteryEngine : (typeof window !== "undefined" ? window.BatteryEngine : null);
+    return Object.assign({}, oldBi, { arrivalSoC: arrival, energyKwh: (parseFloat(oldBi.energyKwh) + dKwh).toFixed(1), status: BE && BE.statusOf ? BE.statusOf(arrival) : oldBi.status });
+  }
+
   /** Makes routes[idx] the active route (used for the first calculation and when the user taps an alternative). */
   applyRoute(routes, idx, start, end, endLatLng, autoStart, opts, wantAlt) {
     this.clearRoute(); // success -> now replace the old route
@@ -400,6 +411,8 @@ class RoutingEngine {
         durationSec: Math.round(step.duration || 0),
         location: loc,
         icon: icon,
+        // v3.10.160 (98): the same maneuver names (and so the same arrows) as the Google map: slight, sharp, fork, ramp, merge
+        maneuver: typeof window !== "undefined" && window.GMapMode && typeof window.GMapMode.osrmManeuver === "function" ? window.GMapMode.osrmManeuver(type, modifier) : null,
         exit: (type === "roundabout" || type === "rotary") && maneuver.exit > 0 ? maneuver.exit : null,   // v3.10.156
         side: type === "arrive" ? RoutingEngine.destSide(modifier) : null,
         stop: !!step._stop,   // v3.10.156: which side of the street the destination is
@@ -521,7 +534,9 @@ class RoutingEngine {
   // Voice prompts BEFORE the maneuver (500 / 200 m / now; 800 / 300 / 80 m above 70 km/h)
   announceApproach(step, idx, dist, speedKmh) {
     if (!this.speech || idx === 0 || !step) return;
-    const tiers = speedKmh > 70 ? [800, 300, 80] : [500, 200, 50];
+    if (step.icon === "straight" && step.instruction === "იარეთ პირდაპირ") return;   // v3.10.160 (94): nothing to do there
+    // v3.10.160 (94): distances by speed (the same as gmap.js voiceTiers): the last prompt 4-7 s before the turn
+    const tiers = speedKmh > 100 ? [800, 500, 200] : (speedKmh > 70 ? [800, 300, 100] : (speedKmh >= 30 ? [500, 200, 50] : [300, 100, 50]));
     let crossed = -1;
     tiers.forEach((t, k) => {
       if (dist <= t && !this.announced.has(k)) { this.announced.add(k); crossed = k; }
@@ -636,7 +651,8 @@ class RoutingEngine {
       }
 
       // Off-route check: > 38 meters deviation for 3 consecutive GPS updates
-      if (minDeviation > 38) {
+      // v3.10.160 (95): only while moving (8+ km/h): standing GPS drift is not a missed turn
+      if (minDeviation > 38 && !(typeof speedKmh === "number" && speedKmh < 8)) {
         this.offRouteStrikes++;
         if (this.offRouteStrikes >= 3 && !this.isRerouting) {
           this.triggerAutoReroute(currentLatLng);
@@ -722,9 +738,14 @@ class RoutingEngine {
       const cf = typeof window !== "undefined" ? window.__carFix : null;   // heading only when moving (a parked GPS heading is noise)
       const heading = cf && typeof cf.headingDeg === "number" && isFinite(cf.headingDeg) && cf.speedMs > 3 ? cf.headingDeg : null;
       const via = ((this.activeRoute && this.activeRoute.via) || []).filter((v) => !v.done);   // stops not reached yet stay
+      // v3.10.160 (104): the trip's arrival % goes on from the old estimate: the new route only adds (or saves) its extra km.
+      // It used to restart from the start % on the remaining km, so the arrival % jumped UP after each reroute.
+      const oldBi = this.activeRoute && this.activeRoute.batteryImpact ? Object.assign({}, this.activeRoute.batteryImpact) : null;
+      const oldLeftKm = this.remainingRouteMeters(currentLatLng) / 1000;
       let fresh = null;
       try { fresh = await this.calculateRoute(currentLatLng, dest, true, { fit: false, silent: true, heading, via }); } finally { this._navQuiet = false; }
       if (!fresh) return;   // v3.10.158: cancelled or replaced while the reroute was on its way
+      if (this.activeRoute) this.activeRoute.batteryImpact = RoutingEngine.carryBattery(oldBi, oldLeftKm, (this.activeRoute.distanceMeters || 0) / 1000, this.batteryEngine) || this.activeRoute.batteryImpact;
       this.emitNav("reroute", { from: currentLatLng, durSec: this.activeRoute && this.activeRoute.durationSeconds });
     } catch (err) {
       console.warn("Auto-reroute failed (old route kept):", err);
@@ -841,6 +862,7 @@ class RoutingEngine {
         streetName: RoutingEngine.hudStreet(step),
         distanceStr: formattedDist,
         icon: step.icon,
+        maneuver: step.maneuver || null,
         distM: distMeters,
         kmh: this._hudKmh || 0,
         lanes: distMeters < 1000 ? this.getLaneGuidance(step.icon, step) : []   // v3.10.155: only on the approach

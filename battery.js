@@ -219,7 +219,9 @@ class BatteryEngine {
   getStats() {
     const config = this.getModelConfig();
     const effectiveKwh = config.usableKwh || config.batteryKwh;
-    const remainingRangeKm = Math.round((this.currentSoC / 100) * (effectiveKwh / (config.consumptionPer100Km / 100)));
+    // v3.10.160 (104): with this car's learned factor (drive-extras.js), the same one the arrival % uses
+    const cal = typeof window !== "undefined" && typeof window.consumptionCalibration === "function" ? (Number(window.consumptionCalibration()) || 1) : 1;
+    const remainingRangeKm = Math.round((this.currentSoC / 100) * (effectiveKwh / (config.consumptionPer100Km * cal / 100)));
     return {
       key: this.modelKey,
       modelName: config.name,
@@ -244,15 +246,19 @@ class BatteryEngine {
     const socUsed = (energyKwh / effectiveKwh) * 100;
     const arrivalSoC = Math.round(this.currentSoC - socUsed);
 
-    let status = "ok"; // ok, low, critical
-    if (arrivalSoC <= 5) status = "critical";
-    else if (arrivalSoC <= 18) status = "low";
-
     return {
       energyKwh: energyKwh.toFixed(1),
       arrivalSoC: arrivalSoC,
-      status: status
+      status: BatteryEngine.statusOf(arrivalSoC),
+      startSoC: this.currentSoC   // v3.10.160 (104): a later % change shifts the arrival by the same amount
     };
+  }
+
+  /** ok / low / critical for an arrival %. v3.10.160 (104): one rule for every place that changes the arrival %. */
+  static statusOf(arrivalSoC) {
+    if (arrivalSoC <= 5) return "critical";
+    if (arrivalSoC <= 18) return "low";
+    return "ok";
   }
 }
 

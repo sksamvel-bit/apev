@@ -362,6 +362,7 @@
     const toast = (m, type, ms) => { if (window.showToast) window.showToast(m, type || "info", ms || 3000); };
     const speak = (t) => { const sp = window.speechAssistant; if (sp && sp.speak) sp.speak(t); };
     if (off("look157")) document.documentElement.classList.add("no157");   // v3.10.157: the new looks off (the old ones back)
+    if (off("look160")) document.documentElement.classList.add("no160");   // v3.10.160: bigger turn banner / chips off (the old look back)
     const isDark = (p) => {
       if (document.body.classList.contains("night-mode-active") || document.documentElement.classList.contains("gmap-dim")) return true;
       const DE = window.DriveExtras;
@@ -457,6 +458,33 @@
       toast("👶🐕 უკანა სავარძელი შეამოწმე (" + Math.round(t) + "°)", "warning", 10000);
       speak("ყურადღება, უკანა სავარძელი შეამოწმეთ");
     });
+    // ---- 101 (v3.10.160): one-time hints for features that are easy to miss: only while parked, at most one per page load,
+    // each at most twice on this device, 4 s, plain box (no animation). ?hints=0 turns them off. ----
+    let hintShown = false;
+    const hint = (id, text) => {
+      if (hintShown || off("hints") || !(window.hasRealFix || window.__lastGpsAt)) return;
+      if ((window.currentSpeedKmhForLock || 0) >= 3) return;
+      const key = "tesla_nav_hint_" + id, n = parseInt(ls(key) || "0", 10) || 0;
+      if (n >= 2) return;
+      hintShown = true; ls(key, String(n + 1));
+      const el = document.createElement("div");
+      el.className = "hint-chip"; el.setAttribute("role", "status"); el.textContent = "💡 " + text;
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 4000);
+    };
+    window.addEventListener("nav:start", (e) => {
+      const d = e.detail || {};
+      if (d.resumed) return;
+      setTimeout(() => { if (document.body.classList.contains("gmap-navigating")) hint("compass", "კომპასზე შეხება: მთელი მარშრუტი"); }, 3000);
+    });
+    const later = (fn, ms) => { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); };   // (unref: Node tests do not wait for it)
+    later(() => {
+      if (document.body.classList.contains("gmap-open") && !document.body.classList.contains("gmap-navigating")) hint("longpress", "რუკაზე ხანგრძლივი დაჭერა: ადგილი და მარშრუტი");
+    }, 20000);
+    later(() => {
+      if (!document.body.classList.contains("gmap-navigating") && !document.documentElement.classList.contains("txt-l") && !document.documentElement.classList.contains("txt-xl")) hint("textsize", "⚙️ პარამეტრებში: ტექსტის ზომა ა / ა+ / ა++");
+    }, 90000);
+
     const chargeSaid = new Set();
     function checkChargeHere() {
       const be = window.batteryEngine, ce = window.chargersEngine, p = window.currentPos, cf = window.__carFix;

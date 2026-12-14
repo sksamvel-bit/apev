@@ -238,8 +238,8 @@ class SpeechAssistant {
     this.busyPrio = prio;
     this.busyUntil = now + SpeechAssistant.estimateMs(text);
 
-    // 1. Play directional chime cue
-    const lower = text.toLowerCase();
+    // 1. Play directional chime cue (v3.10.160 (91): from the turn itself, not its ", შემდეგ …" tail)
+    const lower = String(text).split(/,\s*შემდეგ\s/)[0].toLowerCase();
     if (lower.includes("მარჯვნივ")) {
       this.playChime("turn-right");
     } else if (lower.includes("მარცხნივ")) {
@@ -263,6 +263,7 @@ class SpeechAssistant {
     }
 
     // 3. Georgian TTS Voice Synthesis (Zero English fallback: only if audio clip not played and Georgian voice exists)
+    let ttsSpoken = false;
     if (!audioPlayed && this.synth) {
       try {
         this.synth.cancel();
@@ -280,6 +281,7 @@ class SpeechAssistant {
           });
 
           if (kaVoice) {
+            ttsSpoken = true;
             utterance.voice = kaVoice;
             utterance.onend = () => this.doneSpeaking(token);
             utterance.onerror = () => this.doneSpeaking(token);
@@ -295,6 +297,13 @@ class SpeechAssistant {
       }
     }
 
+    // v3.10.160 (92): nothing was said (no clip, no Georgian voice: camera, rail, school, weather lines): only the chime
+    // played, so the line holds the voice for the chime's length, not the 4-6 s the text would take. A turn prompt
+    // waiting behind it is said now instead of late or never.
+    if (!audioPlayed && !ttsSpoken) {
+      this.busyUntil = now + 700;
+      if (this.pending) this.schedulePending(700);
+    }
     this.lastPrompt = text;
     this.lastPromptTime = now;
   }

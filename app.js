@@ -35,6 +35,16 @@ let currentSpeedKmh = 0;
 let isFollowCar = true;
 let wakeLock = null;
 
+/** v3.10.160 (98): the Google map's turn arrows (gmap.js maneuverIcon) on our map too: slight, sharp, fork, ramp and merge get
+ *  their own arrow (a slight left used to show a full left turn). null = no such arrow: the old filled icons are used. */
+function turnIconSvg(maneuver) {
+  if (!maneuver || /^(ARRIVE|DEPART)$/.test(maneuver) || /(^|[?&])look160=0(&|$)/.test(location.search)) return null;
+  const G = window.GMapMode, mi = G && typeof G.maneuverIcon === "function" ? G.maneuverIcon(maneuver) : null;
+  if (!mi || !mi.d) return null;
+  return '<svg viewBox="0 0 24 24" class="turn-stroke" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><g' +
+    (mi.left ? ' transform="translate(24 0) scale(-1 1)"' : "") + '><path d="' + mi.d + '"/></g></svg>';
+}
+
 // SVG Icons for Turn-by-Turn HUD
 const MANEUVER_ICONS = {
   "straight": `<svg viewBox="0 0 24 24"><path d="M12 2L6 8h4v12h4V8h4L12 2z"/></svg>`,
@@ -160,7 +170,7 @@ function initClock() {
 const OFM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 const OFM_STYLE_CACHE_KEY = "tesla_nav_ofm_style_v1";
 const MAP_STYLE_KEYS = ["openfreemap", "google-roads"];
-const APP_VERSION = "3.10.159";
+const APP_VERSION = "3.10.160";
 const MAP_DEFAULT_ZOOM = 16;      // MapLibre zoom (Leaflet-equivalent 17)
 // Performance experiments (all default to the normal behaviour): ?labels=0 hides the base-map labels/icons, ?markers=0 skips the
 // charger DOM markers, ?pitch=N sets the heading-up tilt (0-60). Used to find what makes the car's browser slow.
@@ -952,7 +962,18 @@ function initSubsystems() {
   // Initial battery stats render
   if (batteryEngine) {
     updateBatteryUI(batteryEngine.getStats());
-    batteryEngine.onBatteryChange = (stats) => updateBatteryUI(stats);
+    batteryEngine.onBatteryChange = (stats) => {
+      updateBatteryUI(stats);
+      // v3.10.160 (104): the driver corrected the % during a trip: the arrival % moves by the same amount (it stayed frozen)
+      const bi = routingEngine && routingEngine.activeRoute && routingEngine.activeRoute.batteryImpact;
+      if (bi && isFinite(bi.arrivalSoC) && isFinite(bi.startSoC) && stats && isFinite(stats.currentSoC) && stats.currentSoC !== bi.startSoC) {
+        bi.arrivalSoC = Math.round(bi.arrivalSoC + stats.currentSoC - bi.startSoC);
+        bi.startSoC = stats.currentSoC;
+        if (window.BatteryEngine && window.BatteryEngine.statusOf) bi.status = window.BatteryEngine.statusOf(bi.arrivalSoC);
+        const pa = document.getElementById("preview-battery-arrival");
+        if (pa && !routingEngine.isNavigating) pa.textContent = "🔋 ჩასვლისას: ~" + bi.arrivalSoC + "% (შეფასება)";
+      }
+    };
   }
 
   // Cached DOM elements & dirty-checking states for 60 FPS HUD rendering
@@ -1002,9 +1023,10 @@ function initSubsystems() {
       maneuverStreetEl.textContent = data.streetName;
       lastManeuverState.street = data.streetName;
     }
-    if (data.icon !== lastManeuverState.icon && maneuverIconEl) {
-      maneuverIconEl.innerHTML = MANEUVER_ICONS[data.icon] || MANEUVER_ICONS["straight"];
-      lastManeuverState.icon = data.icon;
+    const iconKey = (data.maneuver || "") + "|" + data.icon;
+    if (iconKey !== lastManeuverState.icon && maneuverIconEl) {
+      maneuverIconEl.innerHTML = turnIconSvg(data.maneuver) || MANEUVER_ICONS[data.icon] || MANEUVER_ICONS["straight"];
+      lastManeuverState.icon = iconKey;
     }
 
     // v3.10.157 (61): "turn now": under 150 m (300 m above 70 km/h) the card is brighter, the street line gives way to a bar that
@@ -1184,12 +1206,17 @@ function initGeolocation() {
       try { const d = (window.__dbg = window.__dbg || { fixes: [] }); d.fixes.push({ t: Date.now(), lat, lng, acc: coords.accuracy, spd: coords.speed, hdg: coords.heading }); if (d.fixes.length > 40) d.fixes.shift(); } catch (_) {}
 
       updateVehicleMarker(lat, lng, rawHeading, speed, coords.accuracy);
-      checkSpeedCameras({ lat, lng }, speed);
-      // v3.10.153 ?accel=1 only: the raw speed (not rounded) and the fix's own time stamp
-      if (window.__accelHook) window.__accelHook({ t: position.timestamp || Date.now(), kmh: typeof coords.speed === "number" && isFinite(coords.speed) ? coords.speed * 3.6 : speed, lat, lng });
-      if (window.__navFixHook) { try { window.__navFixHook({ t: Date.now(), lat, lng, kmh: speed, acc: coords.accuracy, rawHdg: rawHeading }); } catch (e) { console.warn("nav extras:", e); } }   // v3.10.157 (69, 70)
-      if (window.__tripHook) window.__tripHook({ t: position.timestamp || Date.now(), kmh: speed, lat, lng, acc: coords.accuracy });   // v3.10.154 trip log (local only)
-      fetchWeatherForPos(lat, lng);
+      // v3.10.160 (88): the arrow/camera got the fix above; the checks below run in their own task right after, so the
+      // browser can draw a frame in between instead of one long GPS callback
+      const fixT = position.timestamp || Date.now(), acc = coords.accuracy;
+      const rawKmh = typeof coords.speed === "number" && isFinite(coords.speed) ? coords.speed * 3.6 : speed;
+      if (window.__accelHook) window.__accelHook({ t: fixT, kmh: rawKmh, lat, lng });   // v3.10.153 ?accel=1 only: raw speed, fix time stamp
+      setTimeout(() => {
+        checkSpeedCameras({ lat, lng }, speed);
+        if (window.__navFixHook) { try { window.__navFixHook({ t: Date.now(), lat, lng, kmh: speed, acc, rawHdg: rawHeading }); } catch (e) { console.warn("nav extras:", e); } }   // v3.10.157 (69, 70)
+        if (window.__tripHook) window.__tripHook({ t: fixT, kmh: speed, lat, lng, acc });   // v3.10.154 trip log (local only)
+        fetchWeatherForPos(lat, lng);
+      }, 0);
 
       if (routingEngine && routingEngine.isNavigating) {
         const signalAhead = routingEngine.updateVehiclePosition(currentPos, speed, currentHeading);
@@ -1271,6 +1298,7 @@ let cachedCarIconEl = null;
 let lastGpsPos = null;
 let lastGpsTime = 0;
 let gpsJumpRun = 0;   // v3.10.158: fixes in a row held back by the jump filter
+let savedHeadingAt = 0, savedHeadingVal = 0;   // v3.10.160 (88): last heading written to localStorage
 let lastHeadingFixPos = null;
 let lastKnownValidHeading = (() => {
   const saved = parseFloat(localStorage.getItem("tesla_nav_saved_heading"));
@@ -1415,9 +1443,12 @@ function updateVehicleMarker(lat, lng, headingDeg, speedKmh, accuracyMeters = nu
   // Angular interpolation with adaptive shortest-angular-path smoothing
   if (targetHeading !== null) {
     lastKnownValidHeading = targetHeading;
-    try {
-      localStorage.setItem("tesla_nav_saved_heading", String(Math.round(lastKnownValidHeading)));
-    } catch (_) {}
+    // v3.10.160 (88): saved only when it turned 5+ degrees or every 10 s (a localStorage write on every fix is a synchronous disk write)
+    const hs = Math.round(lastKnownValidHeading), hNow = Date.now();
+    if (savedHeadingAt === 0 || hNow - savedHeadingAt > 10000 || Math.abs(shortestAngleDiff(hs, savedHeadingVal)) >= 5) {
+      savedHeadingAt = hNow; savedHeadingVal = hs;
+      try { localStorage.setItem("tesla_nav_saved_heading", String(hs)); } catch (_) {}
+    }
   }
   if (lastKnownValidHeading !== null) {
     const normCur = ((continuousHeading % 360) + 360) % 360;
@@ -1462,7 +1493,11 @@ function updateVehicleMarker(lat, lng, headingDeg, speedKmh, accuracyMeters = nu
     // gets this (not continuousHeading, which is already smoothed per fix and would make turns lag by seconds).
     mapCamera.setFix({ lng, lat, headingDeg: lastKnownValidHeading, speedMs: speedKmh / 3.6 });
   }
-  if (!window.__benchActive) window.__carFix = { lat, lng, headingDeg: lastKnownValidHeading, speedMs: speedKmh / 3.6 }; // Google mode (gmap.js) glides its arrow from this; the rotation test feeds it meanwhile
+  // v3.10.160 (85): `t` = when the fix arrived; gmap.js starts its glide from that time (it used to stamp the 250 ms poll time: a 0-3.5 m surge each second)
+  if (!window.__benchActive) {
+    window.__carFix = { lat, lng, headingDeg: lastKnownValidHeading, speedMs: speedKmh / 3.6, t: now }; // Google mode (gmap.js) glides its arrow from this; the rotation test feeds it meanwhile
+    if (typeof window.__onCarFix === "function") { try { window.__onCarFix(); } catch (e) { console.warn("gmap fix:", e); } }
+  }
 
   // Dirty check: only update DOM textContent when speed actually changes
   if (speedKmh !== lastRenderedSpeed) {
@@ -1516,9 +1551,13 @@ function watchSystemStatus(dot) {
   if (navigator.onLine === false) { const el = document.getElementById("net-offline"); if (el) el.hidden = false; }
 }
 
+let gpsQualityShown = "";   // v3.10.160 (88): the dot's classes change only when the level changes, not on every fix
 function updateGpsStatusQuality(accuracyMeters) {
   const dot = document.getElementById("gps-status-dot");
   if (!dot) return;
+  const lvl = accuracyMeters <= 8 ? "gps-exact" : (accuracyMeters <= 20 ? "gps-good" : "gps-weak");
+  if (lvl === gpsQualityShown && dot.classList.contains(lvl) && !dot.classList.contains("simulated")) return;
+  gpsQualityShown = lvl;
   dot.classList.remove("simulated", "gps-weak", "gps-good", "gps-exact");
   if (accuracyMeters <= 8) {
     dot.classList.add("gps-exact");
@@ -2300,12 +2339,27 @@ let toastShown = null, toastQueue = [];
 const toastSeen = new Map();
 function toastNavigating() {
   const hud = document.getElementById("nav-hud");
-  return !!((hud && hud.classList.contains("active")) || document.body.classList.contains("gmap-navigating"));
+  // v3.10.160 (102): driving without a destination counts too (5+ km/h): one toast at a time, no repeats within 10 s
+  return !!((hud && hud.classList.contains("active")) || document.body.classList.contains("gmap-navigating") || (window.currentSpeedKmhForLock || 0) > 5);
+}
+/** v3.10.160 (102): what the driver must see first: wrong way, hazards, GPS lost, police/accident/works reports (4) beat an
+ *  error answer to a tap (3); a toast pushed off by a higher one comes back after it instead of being lost. */
+const TOAST_SAFETY_RE = /^(⛔|🚫|📡|⚠️|💥|🚧|👮|🚸|🛑|🧊)/u;
+function toastRank(item) { return TOAST_SAFETY_RE.test(String(item.message || "")) ? 4 : (TOAST_RANK[item.type] || 1); }
+/** v3.10.160 (102): a toast that asks for a tap ("შეცვალე ✎", marked with ✎) waits until the car has stood still for ~3 s (2 min at most). */
+const TOAST_TAP_RE = /✎/;   // (not "შეეხე": that one answers a tap the driver just made, e.g. "კიდევ ერთხელ შეეხე")
+function holdToastUntilStopped(message, type, duration, tries, still) {
+  setTimeout(() => {
+    const stopped = (window.currentSpeedKmhForLock || 0) <= 3;
+    if (stopped && still) { showToast(message, type, duration, true); return; }
+    if (tries < 40) holdToastUntilStopped(message, type, duration, tries + 1, stopped);
+  }, 3000);
 }
 function toastDuration(message, duration) {
   return Math.max(duration || 0, Math.min(9000, 2500 + String(message || "").length * 45));
 }
-function showToast(message, type = "info", duration = 3500) {
+function showToast(message, type = "info", duration = 3500, released) {
+  if (!released && TOAST_TAP_RE.test(String(message || "")) && (window.currentSpeedKmhForLock || 0) > 3) { holdToastUntilStopped(message, type, duration, 0, false); return; }
   const now = Date.now(), key = type + "|" + message;
   const nav0 = toastNavigating();
   const seen = toastSeen.get(key);
@@ -2323,8 +2377,16 @@ function showToast(message, type = "info", duration = 3500) {
   container.classList.toggle("nav-mode", nav);
   const item = { message, type, ms: toastDuration(message, duration) };
   if (nav && toastShown && toastShown.el.isConnected) {
-    if ((TOAST_RANK[type] || 1) > (TOAST_RANK[toastShown.type] || 1)) { clearTimeout(toastShown.timer); toastShown.el.remove(); toastShown = null; }
-    else { toastQueue.push(item); if (toastQueue.length > 3) toastQueue.shift(); return; }
+    if (toastRank(item) > toastRank(toastShown.item)) {
+      clearTimeout(toastShown.timer); toastShown.el.remove();
+      if (toastRank(toastShown.item) >= 2) toastQueue.unshift(toastShown.item);   // a warning pushed off comes back after this one
+      toastShown = null;
+    } else {
+      // the queue keeps the most important ones: a full queue drops its lowest-ranked (oldest first), never a safety toast for an info
+      toastQueue.push(item);
+      if (toastQueue.length > 3) { let lo = 0; toastQueue.forEach((q, k) => { if (toastRank(q) < toastRank(toastQueue[lo])) lo = k; }); toastQueue.splice(lo, 1); }
+      return;
+    }
   }
   renderToast(container, item);
 }
@@ -2339,7 +2401,7 @@ function renderToast(container, item) {
   if (iconSpan.textContent) toast.append(iconSpan, document.createTextNode(" "));
   toast.append(msgSpan);
   container.appendChild(toast);
-  const rec = { el: toast, type: item.type, timer: 0 };
+  const rec = { el: toast, type: item.type, item, timer: 0 };
   toastShown = rec;
   rec.timer = setTimeout(() => {
     toast.style.opacity = "0";
@@ -2389,6 +2451,7 @@ function openBatteryDialog(current, modelName) {
             <input type="number" id="battery-dialog-input" class="setting-input" min="1" max="100" inputmode="numeric" style="width:110px;min-height:56px;font-size:1.6rem;text-align:center;">
             <button type="button" class="btn-primary" id="battery-dialog-plus" style="min-width:64px;min-height:56px;font-size:1.6rem;">+</button>
           </div>
+          <div id="battery-dialog-presets" style="display:flex;gap:8px;width:100%;">${[20, 40, 60, 80, 100].map((v) => `<button type="button" class="btn-secondary" data-soc="${v}" style="flex:1;min-height:56px;font-size:1.15rem;font-weight:800;">${v}</button>`).join("")}</div>
           <button type="button" class="btn-primary" id="battery-dialog-ok" style="width:100%;min-height:56px;font-size:1.1rem;">შენახვა</button>
         </div>
       </div>`;
@@ -2398,8 +2461,14 @@ function openBatteryDialog(current, modelName) {
     const close = () => ov.classList.remove("open");
     ov.querySelector("#battery-dialog-close").addEventListener("click", close);
     ov.addEventListener("click", e => { if (e.target === ov) close(); });
-    ov.querySelector("#battery-dialog-minus").addEventListener("click", () => { inp.value = clamp((parseInt(inp.value, 10) || 0) - 5); });
-    ov.querySelector("#battery-dialog-plus").addEventListener("click", () => { inp.value = clamp((parseInt(inp.value, 10) || 0) + 5); });
+    // v3.10.160 (104): − / + now step 1 % (exact), the 20/40/60/80/100 row saves with one tap
+    ov.querySelector("#battery-dialog-minus").addEventListener("click", () => { inp.value = clamp((parseInt(inp.value, 10) || 0) - 1); });
+    ov.querySelector("#battery-dialog-plus").addEventListener("click", () => { inp.value = clamp((parseInt(inp.value, 10) || 0) + 1); });
+    ov.querySelectorAll("#battery-dialog-presets [data-soc]").forEach((b) => b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      batteryEngine.setSoC(parseInt(b.getAttribute("data-soc"), 10));
+      close();
+    }));
     ov.querySelector("#battery-dialog-ok").addEventListener("click", () => {
       const val = parseInt(inp.value, 10);
       if (!isNaN(val) && val >= 1 && val <= 100) batteryEngine.setSoC(val);
@@ -3141,7 +3210,8 @@ function initRemoteSession() {
       const a = (hdg - 90) * Math.PI / 180;   // centre of the circle is to the right of the car
       const dLat = (R * Math.sin(a)) / 111320, dLng = (R * Math.cos(a)) / (111320 * Math.cos(start.lat * Math.PI / 180));
       realSetFix({ lng: start.lng + dLng, lat: start.lat + dLat, headingDeg: hdg, speedMs });
-      window.__carFix = { lng: start.lng + dLng, lat: start.lat + dLat, headingDeg: hdg, speedMs };   // Google mode follows this
+      window.__carFix = { lng: start.lng + dLng, lat: start.lat + dLat, headingDeg: hdg, speedMs, t: performance.now() };   // Google mode follows this
+      if (typeof window.__onCarFix === "function") { try { window.__onCarFix(); } catch (_) {} }   // v3.10.160 (85)
     };
     if (!idle) { feed(); fixTimer = setInterval(feed, 1000); }   // GPS rate: 1 fix per second, the camera smooths in between
     if (benchBtn) benchBtn.textContent = "⏳ იზომება 10 წმ…";

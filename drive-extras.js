@@ -109,7 +109,7 @@
       // v3.10.156 (45, 46): bus lane / hazard sign / conditional limit from the same OSM road data
       sl.onWayNote = (n) => {
         const sp = window.speechAssistant;
-        if (n.kind === "bus") toast("🚌 ამ ქუჩაზე ავტობუსის ზოლია: ის ზოლი არ დაიკავო (ჯარიმა)", "info", 5000);
+        if (n.kind === "bus") toast("🚌 ავტობუსის ზოლი: არ დაიკავო", "info", 4000);   // v3.10.160 (102): short, a glance
         else if (n.kind === "cond") toast("🚦 პირობითი სიჩქარის ლიმიტი აქ: " + n.value, "info", 5000);
         else if (n.kind === "hazard") {
           toast("⚠️ " + n.value + (n.ahead ? " წინ ~" + n.ahead + " მ-ში" : " (ამ მონაკვეთზე)"), "warning", 6000);
@@ -136,7 +136,7 @@
       // a page reload (shift into R) restores the navigation and starts it again: the same trip goes on (start time, start place)
       let old = null; try { old = JSON.parse(ls("tesla_nav_trip") || "null"); } catch (_) {}
       if (old && old.dest && d.dest && Date.now() - old.startAt < 4 * 3600e3 && distanceM(old.dest, d.dest) < 100) trip = old;
-      else trip = { startAt: Date.now(), plannedSec: d.durSec || 0, distM: d.distM || 0, destName: d.dest && d.dest.name, dest: d.dest, from: carPos() ? Object.assign({}, carPos()) : null, reroutes: 0, leftAt: null };
+      else trip = { startAt: Date.now(), plannedSec: d.durSec || 0, distM: d.distM || 0, destName: d.dest && d.dest.name, dest: d.dest, from: carPos() ? Object.assign({}, carPos()) : null, reroutes: 0, leftAt: null, env: tripEnv() };
       saveTrip();
       if (eta.token) etaPush({ name: (d.dest && d.dest.name) || "დანიშნულება" });
     });
@@ -462,6 +462,15 @@
       return true;
     }
     function calFactor() { const v = parseFloat(ls(CAL_KEY)); return v >= 0.7 && v <= 1.5 ? v : 1; }
+    /** v3.10.160 (104): what the route itself costs beyond flat driving (cold, speed, wind, load as a factor; climb in kWh), taken
+     *  from our route's estimate at the start. The aged % uses it, so a mountain trip no longer teaches the car's own factor. */
+    function tripEnv() {
+      const re = window.routingEngine, bi = re && re.isNavigating && re.activeRoute && re.activeRoute.batteryImpact, RX = window.RouteExtras;
+      if (!bi) return null;
+      const f = isFinite(bi.factor) ? Math.max(0.7, Math.min(1.8, bi.factor / calFactor())) : 1;
+      let climb = 0; try { climb = bi.climb && RX && RX.climbKwh ? Math.max(0, RX.climbKwh(bi.climb)) : 0; } catch (_) {}
+      return { f, climbKwh: climb };
+    }
     window.consumptionCalibration = calFactor;
     if (!hookSoc()) { let n = 0; const t = setInterval(() => { if (hookSoc() || ++n > 20) clearInterval(t); }, 1000); }
     function ageSoc(trip) {   // called by the first nav:arrive listener while the trip is still known
@@ -470,13 +479,14 @@
       const km = (tl && tl.cur && tl.cur.distM ? tl.cur.distM : trip.distM || 0) / 1000;
       if (!(km >= 3)) return;
       const cfg = be.getModelConfig(), usable = cfg.usableKwh || cfg.batteryKwh;
-      const kwh = km * cfg.consumptionPer100Km / 100 * calFactor();
+      const env = trip.env || null, share = trip.distM > 0 ? Math.min(1, km * 1000 / trip.distM) : 1;
+      const kwh = km * cfg.consumptionPer100Km / 100 * calFactor() * (env && env.f ? env.f : 1) + (env && env.climbKwh ? env.climbKwh * share : 0);   // v3.10.160 (104)
       const from = be.currentSoC, to = Math.max(1, Math.round(from - kwh / usable * 100));
       if (to >= from) return;
       autoSetting = true; try { be.setSoC(to); } finally { autoSetting = false; }
       ls(AUTO_KEY, JSON.stringify({ from, to, t: Date.now() }));
       if (typeof window.updateBatteryChip === "function") window.updateBatteryChip();
-      setTimeout(() => toast("🔋 დაახლოებით " + to + "% დარჩა? თუ სხვაა, შეცვალე ✎ (ასე ვსწავლობ შენი მანქანის ხარჯს)", "info", 8000), 8500);
+      setTimeout(() => toast("🔋 ~" + to + "% დარჩა? სხვაა? შეცვალე ✎", "info", 8000), 8500);
     }
 
     // ---- 40: going to a DC charger (the destination or a stop) in the cold: precondition the battery on the way ----
@@ -492,7 +502,7 @@
       const key = places.map((p) => (+p.lat).toFixed(3) + "," + (+p.lng).toFixed(3)).join(";");
       if (ls("tesla_nav_precond") === key) return;   // once per charger trip (not again after a reload)
       ls("tesla_nav_precond", key);
-      toast("❄️ " + Math.round(wx.tempExact) + "°: დამტენამდე ~30 წთ-ით ადრე ჩართე ბატარეის გათბობა (Tesla: დამუხტვა → წინასწარი გათბობა)", "info", 9000);
+      toast("❄️ " + Math.round(wx.tempExact) + "°: ჩართე ბატარეის გათბობა დამტენამდე", "info", 7000);   // v3.10.160 (102): 6 words (was 14)
     });
 
     // ---- 43: the "mountain pack": a 20+ km trip started while parked: the limit and traffic-light tiles of its first 30 km now ----

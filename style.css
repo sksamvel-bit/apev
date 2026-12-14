@@ -2654,3 +2654,22 @@ html:not(.no157) .route-preview-card .preview-actions-row { position: sticky; bo
 html:not(.no157) .preview-charger-row { flex-wrap: wrap; }
 html:not(.no157) .preview-charger-row span { flex: 1 1 100%; }
 #input-backseat { width: 24px; height: 24px; vertical-align: middle; }
+
+/* ===================== v3.10.160 (ideas 85-104) ?look160=0 switches all of it off: sizes only, no animation, nothing per frame ===================== */
+/* 97: the turn is read in one glance: bigger arrow and distance on the Google banner (the text size setting ა+/ა++ still wins) */
+html:not(.no160) .gmap-nav-icon { width: 52px; height: 52px; }
+html:not(.no160):not(.txt-l):not(.txt-xl) #gmap-nav-dist { font-size: 1.7rem; }
+/* (our map's card keeps its sizes: its instruction shares the distance line, and bigger cut "მოუხვიეთ მარჯვნივ" off) */
+/* 98: the stroke arrows shared with the Google map (fill would paint them solid) */
+.maneuver-icon-box svg.turn-stroke, .maneuver-icon-box svg.turn-stroke * { fill: none !important; }
+body.night-mode-active .maneuver-icon-box svg.turn-stroke { stroke: #e5e7eb; }
+/* 100: navigating on the Google map: the weather and battery chips give their place to the turn banner, which moves up to
+   the top (the battery estimate is in the arrival strip, the clock and the GPS dot stay) */
+html:not(.no160) body.gmap-navigating .top-bar .weather-chip, html:not(.no160) body.gmap-navigating .top-bar .battery-chip { display: none; }
+html:not(.no160) body.gmap-open.gmap-navigating #gmap-nav { top: 10px; }
+/* 104: battery at arrival in the Google arrival strip */
+.gmap-eta-soc { font-size: 0.95rem; font-weight: 800; margin-left: 10px; color: #e2e8f0; }
+.gmap-eta-soc.low { color: #fbbf24; }
+.gmap-eta-soc.critical { color: #f87171; }
+/* 101: a one-time hint while parked (plain box, no blur, no animation) */
+.hint-chip { position: fixed; left: 50%; bottom: 150px; transform: translateX(-50%); z-index: 960; max-width: 520px; padding: 10px 16px; border-radius: 12px; background: #1e293b; color: #f1f5f9; border: 1px solid rgba(255,255,255,0.18); font-size: 1rem; font-weight: 600; box-shadow: 0 4px 12px rgba(0,0,0,0.45); pointer-events: none; }

@@ -44,17 +44,17 @@ const eng = new SC.SpeedCamerasEngine({ storage: store, autoLoad: false });
 ok(eng.isEnabled === true, 'on by default');
 eng.cameras = [near, far]; eng.loaded = true;
 const t0 = 1000000;
-let r = eng.update(pos, 0, 50, t0);
+let r = eng.update(pos, 0, 95, t0);
 ok(r.hit && r.hit.cam === near && r.announce === true, 'first approach: badge + announcement');
 ok(SC.badgeText(r.hit) === '📷 250 მ · 50', 'badge text: ' + SC.badgeText(r.hit));
 ok(/სიჩქარის კამერა 250 მეტრში, ლიმიტი 50/.test(SC.promptText(r.hit)) && /^ყურადღება/.test(SC.promptText(r.hit)), 'spoken text starts with ყურადღება (alert chime): ' + SC.promptText(r.hit));
-r = eng.update(pos, 0, 50, t0 + 5000);
+r = eng.update(pos, 0, 95, t0 + 5000);
 ok(r.hit && r.announce === false, 'a few seconds later: badge still shown, not spoken again');
-ok(eng.update(pos, 0, 50, t0 + 4 * 60 * 1000).announce === true, 'announced again on a later pass');
+ok(eng.update(pos, 0, 95, t0 + 4 * 60 * 1000).announce === true, 'announced again on a later pass');
 ok(eng.update(pos, 0, 5, t0 + 10 * 60 * 1000).hit === null, 'standing in a queue (<15 km/h): nothing');
 ok(SC.badgeText(null) === '', 'no camera: empty badge');
 ok(eng.toggle() === false && store.v[SC.STORAGE_KEY] === '0', 'switching off is remembered');
-ok(eng.update(pos, 0, 50, t0 + 20 * 60 * 1000).hit === null, 'switched off: nothing');
+ok(eng.update(pos, 0, 95, t0 + 20 * 60 * 1000).hit === null, 'switched off: nothing');
 ok(new SC.SpeedCamerasEngine({ storage: store, autoLoad: false }).isEnabled === false, 'stays off after a reload');
 
 // the Georgian clip pack must not read "300 მეტრში" in the camera prompt as a turn

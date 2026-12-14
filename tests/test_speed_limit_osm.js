@@ -78,6 +78,12 @@ const okRes = (data) => ({ ok: true, json: async () => data });
   e.OVERSPEED_ON_ESTIMATE = false; e.currentConfidence = 'confirmed'; e.updateOverspeedUI(66);
   ok(e.cls.speeding === true, 'alarm fires on CONFIRMED limit +6');
   e.updateOverspeedUI(64);
+  ok(e.cls.speeding === true, 'v3.10.160: +4 right after a red stays red (no flicker at the threshold)');
+  e.updateOverspeedUI(61);
+  ok(e.cls.speeding === true, 'v3.10.160: back under +2: still red for 2 s');
+  e._calmSince = Date.now() - 2100; e.updateOverspeedUI(61);
+  ok(e.cls.speeding === false, 'v3.10.160: normal again after 2 s at +2 or less');
+  e.updateOverspeedUI(64);
   ok(e.cls.speeding === false, 'no alarm within +5 tolerance');
 
   // 5. display

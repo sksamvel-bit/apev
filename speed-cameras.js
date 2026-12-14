@@ -63,7 +63,7 @@
    * Cameras AHEAD of the car: closer than maxM, within `cone` degrees of the heading, and (when OSM knows the camera's
    * direction) facing the car's direction of travel. Sorted by distance: [{cam, dist}]
    */
-  function findAhead(cameras, pos, headingDeg, maxM, cone) {
+  function findAhead(cameras, pos, headingDeg, maxM, cone, maxSideM) {
     const out = [];
     if (!cameras || !pos || headingDeg == null || isNaN(headingDeg)) return out;
     const dLat = maxM / 111139 + 0.0005, dLon = dLat / Math.cos(toRad(pos.lat));
@@ -71,13 +71,19 @@
       if (Math.abs(c.lat - pos.lat) > dLat || Math.abs(c.lon - pos.lng) > dLon) continue; // cheap pre-filter
       const d = distanceM(pos.lat, pos.lng, c.lat, c.lon);
       if (d > maxM || d < 15) continue;
-      if (angleDiff(bearingTo(pos.lat, pos.lng, c.lat, c.lon), headingDeg) > cone) continue;
+      const off = angleDiff(bearingTo(pos.lat, pos.lng, c.lat, c.lon), headingDeg);
+      if (off > cone) continue;
+      // v3.10.160 (103): the 30 deg cone is 175 m wide at 350 m: a camera on a parallel street fired. Sideways > maxSideM = not ours
+      if (maxSideM > 0 && d * Math.sin(toRad(off)) > maxSideM) continue;
       if (c.dir != null && angleDiff(c.dir, headingDeg) > 90) continue;   // OSM direction = traffic it watches: the other carriageway
       out.push({ cam: c, dist: d });
     }
     out.sort((a, b) => a.dist - b.dist);
     return out;
   }
+
+  /** v3.10.160 (103): warn ~10 s before the camera: 150 m in town (was 350 m = 31 s at 40 km/h), 450 m on the highway (was 11 s at 110). */
+  function warnDistanceFor(kmh) { return Math.max(150, Math.min(450, Math.round((kmh || 0) / 3.6 * 10))); }
 
   /** Badge text: "📷 300 მ · 60" (rounded to 50 m; the limit only when OSM has it). */
   function badgeText(hit) {
@@ -96,7 +102,9 @@
       this.cameras = [];
       this.loaded = false;
       this.warnedAt = new Map();                      // camera id -> timestamp of the last warning
-      this.warnDistance = opts.warnDistance || 350;   // metres
+      this.warnDistance = opts.warnDistance || 350;   // metres (the most; v3.10.160: by speed, see warnDistanceFor)
+      this.bySpeed = !opts.warnDistance;
+      this.maxSideM = opts.maxSideM != null ? opts.maxSideM : 35;   // v3.10.160 (103)
       this.warnCone = opts.warnCone || 30;            // degrees around the heading
       this.minSpeedKmh = opts.minSpeedKmh || 15;
       this.repeatMs = opts.repeatMs || 3 * 60 * 1000;
@@ -131,7 +139,7 @@
      */
     update(pos, headingDeg, speedKmh, now = Date.now()) {
       if (!this.isEnabled || !this.cameras.length || !(speedKmh >= this.minSpeedKmh)) return { hit: null, announce: false };
-      const ahead = findAhead(this.cameras, pos, headingDeg, this.warnDistance, this.warnCone);
+      const ahead = findAhead(this.cameras, pos, headingDeg, this.bySpeed ? warnDistanceFor(speedKmh) : this.warnDistance, this.warnCone, this.maxSideM);
       if (!ahead.length) return { hit: null, announce: false };
       const hit = ahead[0];
       const last = this.warnedAt.get(hit.cam.id) || 0;
@@ -148,7 +156,7 @@
     return "ყურადღება, სიჩქარის კამერა " + r + " მეტრში" + (hit.cam.ms ? ", ლიმიტი " + hit.cam.ms : "");
   }
 
-  return { parseOverpass, distanceM, bearingTo, angleDiff, findAhead, badgeText, promptText, SpeedCamerasEngine, STORAGE_KEY };
+  return { parseOverpass, distanceM, bearingTo, angleDiff, findAhead, warnDistanceFor, badgeText, promptText, SpeedCamerasEngine, STORAGE_KEY };
 });
 
 if (typeof window !== "undefined" && window.SpeedCameras) window.SpeedCamerasEngine = window.SpeedCameras.SpeedCamerasEngine;

@@ -204,7 +204,7 @@ ok(/GOOGLE_MAPS_KEY/.test(srv) && !/PUBLIC_AUTH_PATHS[^;]*gmaps-config/.test(srv
     const north = G.gpuPlan(prev, { t: 100, heading: 0, pos: { lat: 41.7 + 10 * mpp / 111320, lng: 44.8 } }, view, {});
     ok(Math.abs(north.ty - 160) < 0.01 && Math.abs(north.tx) < 0.01, "v3.10.79: the car 10 px further north (heading 0) -> the picture moves 10 px down");
     ok(G.gpuPlan(prev, { t: 260, heading: 1, pos: prev.center }, view, {}).draw && G.gpuPlan(prev, { t: 50, heading: 13, pos: prev.center }, view, {}).draw, "v3.10.79: Google redraws after 250 ms or a 12+ deg turn");
-    ok(src.includes('S.gpuOn = /[?&]gcam=gpu/.test(q)') && src.includes("if (!S.follow) { S.lastCam = null; gpuReset(); return; }") && /S\.open = false;\n\s*gpuReset\(\);/.test(src), "v3.10.79: only with ?gcam=gpu; panning by hand and closing undo the transform");
+    ok(src.includes('S.gpuOn = /[?&]gcam=gpu/.test(q)') && src.includes("if (!S.follow) { S.lastCam = null; S.zoomTgt = null; gpuReset(); return; }") && /S\.open = false;\n\s*gpuReset\(\);/.test(src), "v3.10.79: only with ?gcam=gpu; panning by hand and closing undo the transform");
     const css = fs.readFileSync(__dirname + "/../style.css", "utf8");
     ok(/body\.gcam-gpu #gmap-canvas \.gm-style div:has\(> a\[href\*="maps\.google\.com\/maps"\]\) \{ left: calc\(16\.67%/.test(css) && /div:has\(> \.gm-style-cc\)/.test(css), "v3.10.79: Google's logo and credit are brought back into view on the oversized map (Google terms)");
     ok(src.includes("function gpuLogo(el, theta)") && src.includes('"rotate(" + (-theta).toFixed(2) + "deg)"'), "v3.10.79: the logo is kept upright while the picture turns");
@@ -319,7 +319,7 @@ ok(fs.readFileSync(__dirname + '/../style.css', 'utf8').includes('body.gmap-open
   ok(Math.abs(win.pace() - 1) < 0.1, 'v3.10.145: an old jam leaves the 5 min window (pace ' + win.pace().toFixed(2) + ')');
   ok(G.liveRemainSec(1200, 1.5) === 1500 && G.liveRemainSec(300, 1.5) === 450 && G.liveRemainSec(1200, 1) === 1200, 'v3.10.145: the pace changes only the next 10 min of the plan');
   ok(G.etaInfo(1113, 2226, 1200, 0, 1.5).dur === '15 წთ' && G.etaInfo(1113, 2226, 1200, 0).dur === '10 წთ', 'v3.10.145: etaInfo uses the pace (default 1)');
-  ok(/S\.glide\.setFix\(fix, performance\.now\(\), snap\)/.test(src) && /if \(S\.pace\) S\.pace\.reset\(\);   \/\/ a new plan/.test(src), 'v3.10.145: syncCar feeds the snap to the glide; a reroute resets the pace');
+  ok(/S\.glide\.setFix\(fix, fixT, snap\)/.test(src) && /if \(S\.pace\) S\.pace\.reset\(\);   \/\/ a new plan/.test(src), 'v3.10.145: syncCar feeds the snap to the glide; a reroute resets the pace');
 }
 
 // ---- v3.10.145: traffic colours only on the chosen route (Enterprise SKU under its own cap) ----
@@ -397,7 +397,7 @@ ok(/strokeColor: "#3e6ae1", strokeOpacity: 0\.7, strokeWeight: 4/.test(src) && !
   ok(G.hasArrived(25, null) && G.hasArrived(120, 20) && !G.hasArrived(120, 80) && !G.hasArrived(120, null), 'v3.10.104: arrival by 30 m to the place or 30 m of route left');
   const now = 1e12, saved = JSON.stringify({ name: 'X', address: 'A', lat: 41.7, lng: 44.8, t: now - 60000 });
   ok(G.parseSavedNav(saved, now).lat === 41.7 && G.parseSavedNav(saved, now + 11 * 60e3) === null && G.parseSavedNav('{bad', now) === null && G.parseSavedNav(null, now) === null, 'v3.10.105: saved navigation fresh for 10 min only, junk ignored');
-  ok(/localStorage\.setItem\(NAV_KEY/.test(src) && /if \(was\) \{ try \{ localStorage\.removeItem\(NAV_KEY\)/.test(src) && /setInterval\(syncCar, 250\)\);\s*resumeSavedNav\(\);/.test(src), 'v3.10.104: saved on start, cleared on stop, resumed when the Google map opens');
+  ok(/localStorage\.setItem\(NAV_KEY/.test(src) && /if \(was\) \{ try \{ localStorage\.removeItem\(NAV_KEY\)/.test(src) && /setInterval\(syncCar, 1000\)\);\s*resumeSavedNav\(\);/.test(src), 'v3.10.104: saved on start, cleared on stop, resumed when the Google map opens');
   ok(/\$\("gmap-card-start"\)\.hidden = false;/.test(src), 'v3.10.104: start button also for the OSRM fallback route');
 }
 
@@ -448,7 +448,7 @@ ok(/strokeColor: "#3e6ae1", strokeOpacity: 0\.7, strokeWeight: 4/.test(src) && !
 {
   ok(G.autoZoom(0, 17) === 18 && G.autoZoom(40, 17) === 17 && G.autoZoom(90, 17) === 16, 'v3.10.110: standing 18, town 17, fast 16');
   ok(G.autoZoom(18, 18) === 18 && G.autoZoom(25, 18) === 17 && G.autoZoom(60, 16) === 16 && G.autoZoom(50, 16) === 17, 'v3.10.110: hysteresis around 12-20 and 55-65 km/h');
-  ok(/S\.manualZoomAt = Date\.now\(\); S\.map\.setZoom\(S\.map\.getZoom\(\) \+ 1\)/.test(src) && /Date\.now\(\) - \(S\.manualZoomAt \|\| 0\) < 60000/.test(src) && /S\.manualZoomAt = 0;/.test(src), 'v3.10.110: + / − keeps the driver zoom for 60 s, ◎ returns to the speed zoom');
+  ok(/S\.manualZoomAt = Date\.now\(\); S\.zoomTgt = null; S\.map\.setZoom\(Math\.round\(S\.map\.getZoom\(\)\) \+ 1\)/.test(src) && /Date\.now\(\) - \(S\.manualZoomAt \|\| 0\) < 60000/.test(src) && /S\.manualZoomAt = 0;/.test(src), 'v3.10.110: + / − keeps the driver zoom for 60 s, ◎ returns to the speed zoom');
   const appSrc = fs.readFileSync(__dirname + '/../app.js', 'utf8');
   ok(/S\.noAutoZoom = \/\[\?&\]gzoom=0/.test(src) && !/q: "gmap3d=1"/.test(appSrc), 'v3.10.110: ?gzoom=0; the fps suite rows keep a fixed zoom');
 }
@@ -641,8 +641,8 @@ ok(/strokeColor: "#3e6ae1", strokeOpacity: 0\.7, strokeWeight: 4/.test(src) && !
 {
   const css = fs.readFileSync(__dirname + '/../style.css', 'utf8');
   ok(src.includes('const LONG_PRESS_MS = 500;') && src.includes('S.map.addListener("contextmenu"') && !/addListener\("click", \(e\) => \{[^}]*tapPlace/.test(src), 'v3.10.140: a place is marked by a long press only, a short tap just tucks the panel away');
-  const iS = src.indexOf('function startNavigation()'), sn = src.slice(iS, src.indexOf('function saveNav()'));
-  ok(sn.includes('if ((S.lastKmh || 0) < 5) enterOverview("park");') && src.includes('if (S.overview === "park" && S.navigating && S.lastKmh > 8) exitOverview();'), 'v3.10.140: navigation started while standing shows the whole route until the car drives off');
+  const iS = src.indexOf('function startNavigation(opts)'), sn = src.slice(iS, src.indexOf('function saveNav()'));
+  ok(sn.includes('if (!resumed && (S.lastKmh || 0) < 5) enterOverview("park");') && src.includes('if (S.overview === "park" && S.navigating && S.lastKmh > 8) exitOverview();'), 'v3.10.140: navigation started while standing shows the whole route until the car drives off');
   ok(src.includes('if (S.navigating) { if (S.overview) exitOverview(); else enterOverview("tap"); } else toggleNorthUp();') && css.includes('#gmap-compass.overview'), 'v3.10.140: the compass during navigation toggles the route overview');
   ok(src.includes('if (S.overview && m.getZoom() > 17) m.setZoom(17);'), 'v3.10.140: a short route overview is not closer than zoom 17');
 }

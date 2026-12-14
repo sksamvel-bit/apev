@@ -342,7 +342,9 @@
         kwhEl.title = [c ? "აღმართი +" + c.up + " მ, დაღმართი −" + c.down + " მ" : "", "ტემპერატურა +" + Math.round(cond.parts.temp * 100) + "%", "სიჩქარე +" + Math.round(cond.parts.speed * 100) + "%", "ქარი " + Math.round(cond.parts.wind * 100) + "%"].filter(Boolean).join(", ");
       }
       if (arrivalEl) arrivalEl.textContent = "🔋 ჩასვლისას: ~" + arrival + "% (" + (route.via && route.via.length ? "დატენვის გარეშე" : "შეფასება") + ")";
-      route.batteryImpact = Object.assign({}, route.batteryImpact || {}, { arrivalSoC: arrival, energyKwh: kwh.toFixed(1), climb: c, factor: cond.factor });
+      // v3.10.160 (104): the colour follows the adjusted % (it kept the flat estimate's "ok" while showing 12 %)
+      const st = window.BatteryEngine && window.BatteryEngine.statusOf ? window.BatteryEngine.statusOf(arrival) : (route.batteryImpact && route.batteryImpact.status);
+      route.batteryImpact = Object.assign({}, route.batteryImpact || {}, { arrivalSoC: arrival, energyKwh: kwh.toFixed(1), climb: c, factor: cond.factor, status: st, startSoC: be.currentSoC });
     }
     // v3.10.156 (37): the trip's cost in ₾ (home price from the settings, DC = the chargers' median price), in the kWh line's tip
     {

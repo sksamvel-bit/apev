@@ -111,8 +111,16 @@ function verifyToken(tokenStr) {
 
 // Real client IP. Behind Render the LAST X-Forwarded-For entry is the one the proxy appended;
 // the first ones are client-controlled and must not be trusted for rate limiting.
+let ipHeadersLogged = false;
 function clientIp(req) {
   const xff = req.headers['x-forwarded-for'];
+  // v3.10.160 (audit, to verify the rule above on Render): once per start, which proxy headers arrive and how many
+  // X-Forwarded-For entries (no addresses are logged)
+  if (!ipHeadersLogged && xff) {
+    ipHeadersLogged = true;
+    const names = ['cf-connecting-ip', 'true-client-ip', 'x-real-ip', 'cf-ray', 'rndr-id'].filter((h) => req.headers[h] != null);
+    console.log('[ip] x-forwarded-for entries=' + String(xff).split(',').filter((x) => x.trim()).length + ' other=' + (names.join(',') || 'none'));
+  }
   if (xff) {
     const parts = String(xff).split(',').map(x => x.trim()).filter(Boolean);
     if (parts.length) return parts[parts.length - 1].slice(0, 64);
@@ -315,13 +323,16 @@ function hasActiveSession(urlObj) {
 const quotaAdapter = (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN)
   ? createUpstashRedisAdapter({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN, key: process.env.UPSTASH_REDIS_KEY || 'routes_usage_quota' })
   : null;
+// v3.10.160 (audit): an env cap can never go past the free tier, even with a typo (40000): day cap x 31 <= free, month <= 80 %
+function clampDayCap(v, freeMonthly) { return Math.max(0, Math.min(v, Math.floor(freeMonthly / 31))); }
+function clampMonthCap(v, freeMonthly) { return Math.max(0, Math.min(v, Math.floor(freeMonthly * 0.8))); }
 const quotaFile = process.env.QUOTA_FILE_PATH || (process.env.DATA_DIR ? path.join(process.env.DATA_DIR, 'routes-usage.json') : path.join(__dirname, 'routes-usage.json'));
 const ROUTE_QUOTA = createRouteQuota({
   strict: true,   // v3.10.149: fail closed when the counter store cannot be read or written
   adapter: quotaAdapter,
   file: quotaAdapter ? null : quotaFile,
-  dayCap: parseInt(process.env.ROUTES_DAILY_CAP, 10) || 100,
-  monthCap: parseInt(process.env.ROUTES_MONTHLY_CAP, 10) || 4000
+  dayCap: clampDayCap(parseInt(process.env.ROUTES_DAILY_CAP, 10) || 100, 5000),
+  monthCap: clampMonthCap(parseInt(process.env.ROUTES_MONTHLY_CAP, 10) || 4000, 5000)
 });
 // Every paid Google call from the page needs a permit (v3.10.44), so the bill stays $0 after the free trial. Free monthly caps from
 // developers.google.com/maps/billing-and-pricing/pricing (checked 2026-10-20): Dynamic Maps 10,000, Autocomplete Requests 10,000,
@@ -336,8 +347,8 @@ function skuQuota(sku, dayDefault, monthDefault) {
     strict: true,
     adapter,
     file: adapter ? null : path.join(path.dirname(quotaFile), 'google-usage-' + sku + '.json'),
-    dayCap: parseInt(process.env['GOOGLE_CAP_' + up + '_DAY'], 10) || dayDefault,
-    monthCap: parseInt(process.env['GOOGLE_CAP_' + up + '_MONTH'], 10) || monthDefault
+    dayCap: clampDayCap(parseInt(process.env['GOOGLE_CAP_' + up + '_DAY'], 10) || dayDefault, GOOGLE_FREE_MONTHLY[sku]),
+    monthCap: clampMonthCap(parseInt(process.env['GOOGLE_CAP_' + up + '_MONTH'], 10) || monthDefault, GOOGLE_FREE_MONTHLY[sku])
   });
 }
 const GOOGLE_QUOTAS = {
@@ -1371,11 +1382,15 @@ let pairTriesAll = { win: 0, n: 0 };
 function pairTriesLimited(ip) {
   const now = Date.now(), win = Math.floor(now / 600000);
   if (pairTriesAll.win !== win) pairTriesAll = { win, n: 0 };
-  if (++pairTriesAll.n > 300) return true;
+  // v3.10.160 (audit): one address over its own 10 tries no longer counts towards the shared 300, so a single client cannot
+  // lock the 6-digit pairing for everyone; the shared limit still stops a guess spread over many addresses
   if (pairTries.size > 5000) pairTries.clear();
   const r = pairTries.get(ip);
-  if (!r || r.win !== win) { pairTries.set(ip, { win, n: 1 }); return false; }
-  return ++r.n > 10;
+  if (r && r.win === win && r.n >= 10) { r.n++; return true; }
+  if (pairTriesAll.n >= 300) return true;
+  pairTriesAll.n++;
+  if (!r || r.win !== win) pairTries.set(ip, { win, n: 1 }); else r.n++;
+  return false;
 }
 
 /** v3.10.155: whose data this is: the owner's devices share one record, each guest PIN its own, the open mode one. */
